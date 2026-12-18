@@ -1,0 +1,24 @@
+[package]
+name = "vieneu-cli"
+version = "0.1.0"
+edition = "2024"
+description = "Standalone CLI & OpenAI-compatible HTTP API server for VieNeu-TTS v3 Turbo pure-Rust ONNX engine"
+
+[[bin]]
+name = "vieneu"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["multipart"] }
+base64 = "0.22"
+bytes = "1"
+futures-util = "0.3"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "macros", "sync", "signal", "time"] }
+uuid = { version = "1", features = ["v4"] }
+vieneu-tts = { path = "../vieneu-tts" }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,24 @@
+# Build output
+/target/
+
+# Local downloaded models, runtime DLLs/SOs, custom cloned voices & demo outputs
+/models/
+/runtime/
+/voices/
+/examples/*.wav
+/examples/*.json
+
+# Guardrails against accidental large binary commits
+*.onnx
+*.data
+*.npz
+*.safetensors
+*.bin
+*.dll
+*.so
+*.so.*
+*.dylib
+*.exe
+*.tmp
+*.dl.tmp
+*.download
