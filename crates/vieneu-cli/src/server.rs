@@ -29,15 +29,18 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
-    time::Instant,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
 use vieneu_tts::{
     ModelVariant, PresetVoiceInfo, SynthParams, VOICE_MODEL, VOICE_MODEL_ENHANCED,
     VOICE_SAMPLE_RATE, VieNeuEngine, VoiceProfile, WinJobObject, max_expected_frames,
     normalize_to_chunks_v3_with_gaps, phonemize_text_with_emotions, resolve_ffmpeg,
-    syllable_count, vietnamese_to_slug, write_wav_pcm16_mono,
+    syllable_count, trim_process_memory, vietnamese_to_slug, write_wav_pcm16_mono,
 };
 
 #[cfg(windows)]
@@ -62,6 +65,7 @@ pub struct ServerConfig {
     pub want_cuda: bool,
     pub threads: usize,
     pub api_key: Option<String>,
+    pub idle_timeout_secs: u64,
 }
 
 struct ServerMeta {
@@ -69,6 +73,16 @@ struct ServerMeta {
     backend_label: String,
     default_voice: String,
     preset_infos: Vec<PresetVoiceInfo>,
+    idle_timeout_secs: u64,
+    model_loaded: Arc<AtomicBool>,
+}
+
+struct EngineReloadConfig {
+    home: PathBuf,
+    variant: ModelVariant,
+    threads: usize,
+    want_cuda: bool,
+    idle_timeout_secs: u64,
 }
 
 #[derive(Clone)]
@@ -140,15 +154,106 @@ enum EngineCmd {
         max_chars: usize,
         reply: oneshot::Sender<Result<Vec<G2pChunkInfo>, String>>,
     },
+    Unload {
+        reply: oneshot::Sender<bool>,
+    },
 }
 
-fn spawn_engine_worker(mut engine: VieNeuEngine) -> mpsc::Sender<EngineCmd> {
-    let (tx, mut rx) = mpsc::channel::<EngineCmd>(32);
+fn run_idle_loop<E, C>(
+    mut slot: Option<E>,
+    mut rx: mpsc::Receiver<C>,
+    idle_timeout: Option<Duration>,
+    loaded_flag: Arc<AtomicBool>,
+    mut on_idle_unload: impl FnMut(),
+    mut dispatch: impl FnMut(&mut Option<E>, &AtomicBool, C),
+) {
+    loaded_flag.store(slot.is_some(), Ordering::Release);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("failed to build VieNeu engine worker timer runtime");
+
+    loop {
+        let next_cmd = match (&slot, idle_timeout) {
+            (Some(_), Some(dur)) => {
+                match rt.block_on(async { tokio::time::timeout(dur, rx.recv()).await }) {
+                    Ok(Some(cmd)) => Some(cmd),
+                    Ok(None) => break,
+                    Err(_) => {
+                        slot = None;
+                        loaded_flag.store(false, Ordering::Release);
+                        trim_process_memory();
+                        on_idle_unload();
+                        None
+                    }
+                }
+            }
+            _ => match rt.block_on(rx.recv()) {
+                Some(cmd) => Some(cmd),
+                None => break,
+            },
+        };
+        if let Some(cmd) = next_cmd {
+            dispatch(&mut slot, &loaded_flag, cmd);
+            loaded_flag.store(slot.is_some(), Ordering::Release);
+        }
+    }
+}
+
+fn ensure_engine_loaded<'a>(
+    slot: &'a mut Option<VieNeuEngine>,
+    cfg: &EngineReloadConfig,
+    loaded_flag: &AtomicBool,
+) -> Result<&'a mut VieNeuEngine, String> {
+    if slot.is_none() {
+        let t0 = Instant::now();
+        let eng = VieNeuEngine::load_variant(&cfg.home, &cfg.variant, cfg.threads, cfg.want_cuda)?;
+        eprintln!(
+            "[vieneu] Đã nạp lại model {} ({}) trong {} ms.",
+            eng.model_name(),
+            eng.backend_label,
+            t0.elapsed().as_millis()
+        );
+        loaded_flag.store(true, Ordering::Release);
+        *slot = Some(eng);
+    }
+    Ok(slot.as_mut().unwrap())
+}
+
+fn spawn_engine_worker(
+    initial_engine: VieNeuEngine,
+    reload_cfg: EngineReloadConfig,
+    model_loaded: Arc<AtomicBool>,
+) -> mpsc::Sender<EngineCmd> {
+    let (tx, rx) = mpsc::channel::<EngineCmd>(32);
+    let idle_timeout = (reload_cfg.idle_timeout_secs > 0)
+        .then(|| Duration::from_secs(reload_cfg.idle_timeout_secs));
     std::thread::Builder::new()
         .name("vieneu-engine-worker".to_string())
         .spawn(move || {
-            while let Some(cmd) = rx.blocking_recv() {
-                match cmd {
+            let idle_secs = reload_cfg.idle_timeout_secs;
+            run_idle_loop(
+                Some(initial_engine),
+                rx,
+                idle_timeout,
+                model_loaded,
+                move || {
+                    eprintln!(
+                        "[vieneu] Đã tự động giải phóng model khỏi RAM/VRAM sau {idle_secs}s nhàn rỗi."
+                    );
+                },
+                move |slot, loaded_flag, cmd| match cmd {
+                    EngineCmd::Unload { reply } => {
+                        let was_loaded = slot.take().is_some();
+                        if was_loaded {
+                            loaded_flag.store(false, Ordering::Release);
+                            trim_process_memory();
+                            eprintln!(
+                                "[vieneu] Đã giải phóng model khỏi RAM/VRAM theo yêu cầu API."
+                            );
+                        }
+                        let _ = reply.send(was_loaded);
+                    }
                     EngineCmd::SynthesizeBatch {
                         text,
                         voice,
@@ -157,13 +262,17 @@ fn spawn_engine_worker(mut engine: VieNeuEngine) -> mpsc::Sender<EngineCmd> {
                         seed,
                         reply,
                     } => {
-                        let res = handle_batch(
-                            &mut engine,
-                            &text,
-                            &voice,
-                            custom_profile.as_ref(),
-                            &params,
-                            seed,
+                        let res = ensure_engine_loaded(slot, &reload_cfg, loaded_flag).and_then(
+                            |engine| {
+                                handle_batch(
+                                    engine,
+                                    &text,
+                                    &voice,
+                                    custom_profile.as_ref(),
+                                    &params,
+                                    seed,
+                                )
+                            },
                         );
                         let _ = reply.send(res);
                     }
@@ -175,9 +284,9 @@ fn spawn_engine_worker(mut engine: VieNeuEngine) -> mpsc::Sender<EngineCmd> {
                         seed,
                         wav_header,
                         chunk_tx,
-                    } => {
-                        handle_stream(
-                            &mut engine,
+                    } => match ensure_engine_loaded(slot, &reload_cfg, loaded_flag) {
+                        Ok(engine) => handle_stream(
+                            engine,
                             &text,
                             &voice,
                             custom_profile.as_ref(),
@@ -185,8 +294,11 @@ fn spawn_engine_worker(mut engine: VieNeuEngine) -> mpsc::Sender<EngineCmd> {
                             seed,
                             wav_header,
                             &chunk_tx,
-                        );
-                    }
+                        ),
+                        Err(e) => {
+                            let _ = chunk_tx.blocking_send(Err(e));
+                        }
+                    },
                     EngineCmd::EnrollClone {
                         ref_path,
                         name,
@@ -194,8 +306,16 @@ fn spawn_engine_worker(mut engine: VieNeuEngine) -> mpsc::Sender<EngineCmd> {
                         use_ref_codes,
                         reply,
                     } => {
-                        let res =
-                            engine.enroll_voice_profile(&ref_path, &name, denoise, use_ref_codes);
+                        let res = ensure_engine_loaded(slot, &reload_cfg, loaded_flag).and_then(
+                            |engine| {
+                                engine.enroll_voice_profile(
+                                    &ref_path,
+                                    &name,
+                                    denoise,
+                                    use_ref_codes,
+                                )
+                            },
+                        );
                         let _ = std::fs::remove_file(&ref_path);
                         let _ = reply.send(res);
                     }
@@ -206,7 +326,9 @@ fn spawn_engine_worker(mut engine: VieNeuEngine) -> mpsc::Sender<EngineCmd> {
                         seed,
                         reply,
                     } => {
-                        let res = handle_oneshot_clone(&mut engine, &ref_path, &text, &params, seed);
+                        let res = ensure_engine_loaded(slot, &reload_cfg, loaded_flag).and_then(
+                            |engine| handle_oneshot_clone(engine, &ref_path, &text, &params, seed),
+                        );
                         let _ = std::fs::remove_file(&ref_path);
                         let _ = reply.send(res);
                     }
@@ -218,15 +340,20 @@ fn spawn_engine_worker(mut engine: VieNeuEngine) -> mpsc::Sender<EngineCmd> {
                         wav_header,
                         chunk_tx,
                     } => {
-                        handle_oneshot_clone_stream(
-                            &mut engine,
-                            &ref_path,
-                            &text,
-                            &params,
-                            seed,
-                            wav_header,
-                            &chunk_tx,
-                        );
+                        match ensure_engine_loaded(slot, &reload_cfg, loaded_flag) {
+                            Ok(engine) => handle_oneshot_clone_stream(
+                                engine,
+                                &ref_path,
+                                &text,
+                                &params,
+                                seed,
+                                wav_header,
+                                &chunk_tx,
+                            ),
+                            Err(e) => {
+                                let _ = chunk_tx.blocking_send(Err(e));
+                            }
+                        }
                         let _ = std::fs::remove_file(&ref_path);
                     }
                     EngineCmd::G2p {
@@ -234,29 +361,39 @@ fn spawn_engine_worker(mut engine: VieNeuEngine) -> mpsc::Sender<EngineCmd> {
                         max_chars,
                         reply,
                     } => {
-                        let (chunks, _) =
-                            normalize_to_chunks_v3_with_gaps(engine.g2p(), &text, max_chars, 20);
-                        let out: Vec<G2pChunkInfo> = chunks
-                            .into_iter()
-                            .map(|normalized| {
-                                let phonemes =
-                                    phonemize_text_with_emotions(engine.g2p(), &normalized);
-                                let syllables = syllable_count(&phonemes);
-                                let frame_cap = max_expected_frames(&phonemes);
-                                let token_ids = engine.tokenizer().encode(&phonemes);
-                                G2pChunkInfo {
-                                    normalized,
-                                    phonemes,
-                                    syllables,
-                                    frame_cap,
-                                    token_ids,
-                                }
-                            })
-                            .collect();
-                        let _ = reply.send(Ok(out));
+                        let res = ensure_engine_loaded(slot, &reload_cfg, loaded_flag).map(
+                            |engine| {
+                                let (chunks, _) = normalize_to_chunks_v3_with_gaps(
+                                    engine.g2p(),
+                                    &text,
+                                    max_chars,
+                                    20,
+                                );
+                                chunks
+                                    .into_iter()
+                                    .map(|normalized| {
+                                        let phonemes = phonemize_text_with_emotions(
+                                            engine.g2p(),
+                                            &normalized,
+                                        );
+                                        let syllables = syllable_count(&phonemes);
+                                        let frame_cap = max_expected_frames(&phonemes);
+                                        let token_ids = engine.tokenizer().encode(&phonemes);
+                                        G2pChunkInfo {
+                                            normalized,
+                                            phonemes,
+                                            syllables,
+                                            frame_cap,
+                                            token_ids,
+                                        }
+                                    })
+                                    .collect()
+                            },
+                        );
+                        let _ = reply.send(res);
                     }
-                }
-            }
+                },
+            );
         })
         .expect("failed to spawn VieNeu engine worker thread");
     tx
@@ -741,10 +878,33 @@ async fn handle_health(State(state): State<ApiState>) -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "model": state.meta.model_name,
         "backend": state.meta.backend_label,
+        "model_loaded": state.meta.model_loaded.load(Ordering::Acquire),
+        "idle_timeout_secs": state.meta.idle_timeout_secs,
         "sample_rate": VOICE_SAMPLE_RATE,
         "preset_voices": state.meta.preset_infos.len(),
         "custom_voices": custom_count,
     }))
+}
+
+async fn handle_models_unload(State(state): State<ApiState>) -> Response {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if state
+        .tx
+        .send(EngineCmd::Unload { reply: reply_tx })
+        .await
+        .is_err()
+    {
+        return err_json(StatusCode::SERVICE_UNAVAILABLE, "Engine worker đang dừng.");
+    }
+    match reply_rx.await {
+        Ok(unloaded) => Json(json!({
+            "status": "ok",
+            "unloaded": unloaded,
+            "model_loaded": state.meta.model_loaded.load(Ordering::Acquire),
+        }))
+        .into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Worker bị gián đoạn."),
+    }
 }
 
 async fn handle_models(State(state): State<ApiState>) -> impl IntoResponse {
@@ -1489,6 +1649,7 @@ fn build_router(state: ApiState) -> Router {
     Router::new()
         .route("/health", get(handle_health))
         .route("/v1/models", get(handle_models))
+        .route("/v1/models/unload", post(handle_models_unload))
         .route("/v1/voices", get(handle_voices))
         .route("/v1/voices/clone", post(handle_voices_clone))
         .route("/v1/voices/{id}", get(handle_voice_get).delete(handle_voices_delete))
@@ -1507,6 +1668,7 @@ pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
     let t_load = Instant::now();
     let engine = VieNeuEngine::load_variant(&cfg.home, &cfg.variant, cfg.threads, cfg.want_cuda)?;
     let load_ms = t_load.elapsed().as_millis();
+    let model_loaded = Arc::new(AtomicBool::new(true));
 
     let meta = Arc::new(ServerMeta {
         model_name: engine.model_name(),
@@ -1516,8 +1678,20 @@ pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
             .unwrap_or("Hải Đăng")
             .to_string(),
         preset_infos: engine.list_preset_voice_infos(),
+        idle_timeout_secs: cfg.idle_timeout_secs,
+        model_loaded: model_loaded.clone(),
     });
-    let tx = spawn_engine_worker(engine);
+    let tx = spawn_engine_worker(
+        engine,
+        EngineReloadConfig {
+            home: cfg.home.clone(),
+            variant: cfg.variant.clone(),
+            threads: cfg.threads,
+            want_cuda: cfg.want_cuda,
+            idle_timeout_secs: cfg.idle_timeout_secs,
+        },
+        model_loaded,
+    );
     let state = ApiState {
         home: cfg.home.clone(),
         api_key: cfg.api_key.clone(),
@@ -1542,6 +1716,14 @@ pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
         "  Model   : {} ({}) | load={} ms",
         meta.model_name, meta.backend_label, load_ms
     );
+    if cfg.idle_timeout_secs > 0 {
+        println!(
+            "  Idle RAM: tự giải phóng sau {}s nhàn rỗi (--idle-timeout 0 để giữ luôn)",
+            cfg.idle_timeout_secs
+        );
+    } else {
+        println!("  Idle RAM: tắt (--idle-timeout 0, giữ nóng model liên tục trong RAM/VRAM)");
+    }
     println!(
         "  Voices  : {} preset + {} custom | Auth: {}",
         meta.preset_infos.len(),
@@ -1552,7 +1734,7 @@ pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
             "none (open)"
         }
     );
-    println!("  Routes  : GET /health, GET /v1/models, GET /v1/voices, GET|DELETE /v1/voices/{{id}}, POST /v1/voices/clone, POST /v1/audio/speech, POST /v1/audio/clone, POST /v1/g2p");
+    println!("  Routes  : GET /health, GET /v1/models, POST /v1/models/unload, GET /v1/voices, GET|DELETE /v1/voices/{{id}}, POST /v1/voices/clone, POST /v1/audio/speech, POST /v1/audio/clone, POST /v1/g2p");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -1567,9 +1749,24 @@ pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
 mod tests {
     use super::*;
     use axum::http::Request as HttpRequest;
+    use std::sync::atomic::AtomicUsize;
 
-    fn mock_state(api_key: Option<String>) -> ApiState {
-        let (tx, _rx) = mpsc::channel(4);
+    struct TrackedEngine {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TrackedEngine {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn mock_state_with_tx(
+        api_key: Option<String>,
+        idle_timeout_secs: u64,
+        model_loaded: Arc<AtomicBool>,
+        tx: mpsc::Sender<EngineCmd>,
+    ) -> ApiState {
         ApiState {
             home: std::env::temp_dir().join("vieneu-http-unit-test"),
             api_key,
@@ -1589,9 +1786,16 @@ mod tests {
                     code_frames: 68,
                     is_default: true,
                 }],
+                idle_timeout_secs,
+                model_loaded,
             }),
             tx,
         }
+    }
+
+    fn mock_state(api_key: Option<String>) -> ApiState {
+        let (tx, _rx) = mpsc::channel(4);
+        mock_state_with_tx(api_key, 20, Arc::new(AtomicBool::new(true)), tx)
     }
 
     #[test]
@@ -1609,7 +1813,7 @@ mod tests {
 
         let app = build_router(mock_state(Some("secret-token".to_string())));
 
-        // 1. /health works without Bearer token
+        // 1. /health works without Bearer token and exposes model_loaded + idle_timeout_secs
         let resp = app
             .clone()
             .oneshot(HttpRequest::builder().uri("/health").body(Body::empty()).unwrap())
@@ -1620,6 +1824,8 @@ mod tests {
         let val: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(val["status"], "ok");
         assert_eq!(val["sample_rate"], 48000);
+        assert_eq!(val["model_loaded"], true);
+        assert_eq!(val["idle_timeout_secs"], 20);
 
         // 2. /v1/models rejected without Bearer token
         let resp = app
@@ -1645,5 +1851,157 @@ mod tests {
         let val: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(val["object"], "list");
         assert!(val["data"].as_array().unwrap().len() >= 4);
+    }
+
+    #[tokio::test]
+    async fn test_idle_timeout_auto_unload_and_reload_cycle() {
+        enum MockCmd {
+            Work(oneshot::Sender<usize>),
+        }
+
+        let loads = Arc::new(AtomicUsize::new(1));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let loaded_flag = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = mpsc::channel::<MockCmd>(4);
+
+        let loads_w = loads.clone();
+        let drops_w = drops.clone();
+        let flag_w = loaded_flag.clone();
+        let handle = std::thread::spawn(move || {
+            run_idle_loop(
+                Some(TrackedEngine {
+                    drops: drops_w.clone(),
+                }),
+                rx,
+                Some(Duration::from_millis(80)),
+                flag_w,
+                || {},
+                move |slot, flag, cmd| match cmd {
+                    MockCmd::Work(reply) => {
+                        if slot.is_none() {
+                            let n = loads_w.fetch_add(1, Ordering::SeqCst) + 1;
+                            *slot = Some(TrackedEngine {
+                                drops: drops_w.clone(),
+                            });
+                            flag.store(true, Ordering::Release);
+                            let _ = reply.send(n);
+                        } else {
+                            let _ = reply.send(loads_w.load(Ordering::SeqCst));
+                        }
+                    }
+                },
+            );
+        });
+
+        assert!(loaded_flag.load(Ordering::Acquire));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Idle timeout fires -> automatically drops model
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(!loaded_flag.load(Ordering::Acquire));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // Next request transparently reloads model
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(MockCmd::Work(reply_tx)).await.unwrap();
+        let load_num = reply_rx.await.unwrap();
+        assert_eq!(load_num, 2);
+        assert!(loaded_flag.load(Ordering::Acquire));
+
+        // Second idle period drops model again
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(!loaded_flag.load(Ordering::Acquire));
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+        drop(tx);
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_idle_timeout_zero_keeps_loaded_and_manual_unload_endpoint() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let loaded_flag = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = mpsc::channel::<EngineCmd>(4);
+
+        let drops_w = drops.clone();
+        let flag_w = loaded_flag.clone();
+        let handle = std::thread::spawn(move || {
+            run_idle_loop(
+                Some(TrackedEngine { drops: drops_w }),
+                rx,
+                None, // idle_timeout_secs == 0 disables auto-unload
+                flag_w,
+                || {},
+                |slot, flag, cmd| {
+                    if let EngineCmd::Unload { reply } = cmd {
+                        let was_loaded = slot.take().is_some();
+                        if was_loaded {
+                            flag.store(false, Ordering::Release);
+                        }
+                        let _ = reply.send(was_loaded);
+                    }
+                },
+            );
+        });
+
+        // With timeout=0 (None), engine stays loaded indefinitely
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(loaded_flag.load(Ordering::Acquire));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        let app = build_router(mock_state_with_tx(None, 0, loaded_flag.clone(), tx));
+
+        // First POST /v1/models/unload drops the model
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/v1/models/unload")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["unloaded"], true);
+        assert_eq!(val["model_loaded"], false);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // Second POST /v1/models/unload reports already unloaded
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/v1/models/unload")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["unloaded"], false);
+        assert_eq!(val["model_loaded"], false);
+
+        // GET /health reflects model_loaded=false and idle_timeout_secs=0
+        let resp = app
+            .oneshot(HttpRequest::builder().uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["model_loaded"], false);
+        assert_eq!(val["idle_timeout_secs"], 0);
+
+        handle.join().unwrap();
     }
 }

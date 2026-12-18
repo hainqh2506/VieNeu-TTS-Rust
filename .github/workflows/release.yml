@@ -16,7 +16,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  ORT_VERSION: "1.31.1"
 
 jobs:
   build:
@@ -30,17 +29,26 @@ jobs:
             artifact: vieneu-windows-x86_64
             bin: vieneu.exe
             ext: zip
+            ort_version: "1.31.1"
             ort_asset: onnxruntime-win-x64-1.31.1.zip
           - os: ubuntu-latest
             artifact: vieneu-linux-x86_64
             bin: vieneu
             ext: tar.gz
+            ort_version: "1.31.1"
             ort_asset: onnxruntime-linux-x64-1.31.1.tgz
           - os: macos-latest
             artifact: vieneu-macos-arm64
             bin: vieneu
             ext: tar.gz
+            ort_version: "1.31.1"
             ort_asset: onnxruntime-osx-arm64-1.31.1.tgz
+          - os: macos-15-intel
+            artifact: vieneu-macos-x86_64
+            bin: vieneu
+            ext: tar.gz
+            ort_version: "1.23.2"
+            ort_asset: onnxruntime-osx-x86_64-1.23.2.tgz
 
     steps:
       - name: Checkout repository
@@ -68,7 +76,7 @@ jobs:
           Copy-Item "assets/voices_v3_turbo.json" "$stage/assets/voices_v3_turbo.json"
           Copy-Item "README.md", "LICENSE" "$stage/"
 
-          $ortUrl = "https://github.com/microsoft/onnxruntime/releases/download/v${env:ORT_VERSION}/${{ matrix.ort_asset }}"
+          $ortUrl = "https://github.com/microsoft/onnxruntime/releases/download/v${{ matrix.ort_version }}/${{ matrix.ort_asset }}"
           Invoke-WebRequest -Uri $ortUrl -OutFile "ort.zip"
           Expand-Archive -Path "ort.zip" -DestinationPath "ort-tmp" -Force
           Get-ChildItem -Path "ort-tmp" -Recurse -Filter "*onnxruntime*.dll" | Copy-Item -Destination "$stage/runtime/"
@@ -88,11 +96,11 @@ jobs:
           cp "assets/voices_v3_turbo.json" "$STAGE/assets/voices_v3_turbo.json"
           cp README.md LICENSE "$STAGE/"
 
-          ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/${{ matrix.ort_asset }}"
+          ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${{ matrix.ort_version }}/${{ matrix.ort_asset }}"
           curl -fSL "$ORT_URL" -o ort.tgz
           mkdir -p ort-tmp
           tar -xzf ort.tgz -C ort-tmp
-          find ort-tmp -type f \( -name "*onnxruntime*.so*" -o -name "*onnxruntime*.dylib" \) -exec cp -P {} "$STAGE/runtime/" \;
+          find ort-tmp \( -type f -o -type l \) \( -name "*onnxruntime*.so*" -o -name "*onnxruntime*.dylib" \) -exec cp -P {} "$STAGE/runtime/" \;
 
           tar -czf "release-assets/${{ matrix.artifact }}.tar.gz" -C dist "${{ matrix.artifact }}"
 

@@ -38,7 +38,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::OnceLock,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use unicode_normalization::UnicodeNormalization;
 
@@ -63,6 +63,7 @@ pub const CODEC_REPO: &str = "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX";
 pub const CODEC_REVISION: &str = "ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae";
 pub const CODEC_SAMPLES_PER_FRAME: usize = 3840;
 pub const ENCODER_PAD_CODE: i64 = 455;
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 20;
 const MAX_REF_SECONDS: f64 = 8.0;
 const STREAM_LEADIN_FRAMES: usize = 4;
 const MAX_STDIN_LINE: usize = 256_000;
@@ -4467,33 +4468,94 @@ fn execute_worker_request(
     Ok(())
 }
 
-/// Persistent JSON-lines stdio worker daemon (keeps model warm in GPU VRAM / RAM).
+/// Persistent JSON-lines stdio worker daemon (defaults to auto-unloading the model after
+/// [`DEFAULT_IDLE_TIMEOUT_SECS`] seconds of inactivity).
 pub fn run_worker_stdio(home: &Path, variant: ModelVariant, want_cuda: bool) -> i32 {
-    let stdin = std::io::stdin();
+    run_worker_stdio_with_idle_timeout(home, variant, want_cuda, DEFAULT_IDLE_TIMEOUT_SECS)
+}
+
+/// Persistent JSON-lines stdio worker daemon with configurable idle RAM/VRAM release.
+///
+/// - `idle_timeout_secs > 0`: drops `VieNeuEngine` and trims OS heap memory after that many
+///   continuous idle seconds without incoming requests, then transparently reloads on the next
+///   synthesis request.
+/// - `idle_timeout_secs == 0`: disables automatic unloading (keeps the model permanently warm).
+pub fn run_worker_stdio_with_idle_timeout(
+    home: &Path,
+    variant: ModelVariant,
+    want_cuda: bool,
+    idle_timeout_secs: u64,
+) -> i32 {
+    enum StdinEvent {
+        Line(String),
+        TooLong,
+    }
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<StdinEvent>(4);
+    std::thread::Builder::new()
+        .name("vieneu-stdio-reader".to_string())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            let mut reader = std::io::BufReader::new(stdin.lock());
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                match reader.read_line(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) if n > MAX_STDIN_LINE => {
+                        if tx.send(StdinEvent::TooLong).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {
+                        if tx.send(StdinEvent::Line(buf.clone())).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .expect("failed to spawn VieNeu stdio reader thread");
+
     let stdout = std::io::stdout();
-    let mut reader = std::io::BufReader::new(stdin.lock());
     let mut out = stdout.lock();
     let mut engine_slot: Option<VieNeuEngine> = None;
-    let mut line = String::new();
 
     loop {
-        line.clear();
-        let n = match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => break,
+        let ev = if engine_slot.is_some() && idle_timeout_secs > 0 {
+            match rx.recv_timeout(Duration::from_secs(idle_timeout_secs)) {
+                Ok(ev) => ev,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    engine_slot = None;
+                    crate::ort_runtime::trim_process_memory();
+                    eprintln!(
+                        "[vieneu-worker] Đã tự động giải phóng model khỏi RAM/VRAM sau {idle_timeout_secs}s nhàn rỗi."
+                    );
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(ev) => ev,
+                Err(_) => break,
+            }
         };
-        if n > MAX_STDIN_LINE {
-            emit_json_line(
-                &mut out,
-                &json!({
-                    "event": "error",
-                    "id": Value::Null,
-                    "message": "Request line exceeds limit",
-                }),
-            );
-            continue;
-        }
+
+        let line = match ev {
+            StdinEvent::TooLong => {
+                emit_json_line(
+                    &mut out,
+                    &json!({
+                        "event": "error",
+                        "id": Value::Null,
+                        "message": "Request line exceeds limit",
+                    }),
+                );
+                continue;
+            }
+            StdinEvent::Line(l) => l,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -4519,6 +4581,24 @@ pub fn run_worker_stdio(home: &Path, variant: ModelVariant, want_cuda: bool) -> 
             .filter(|s| !s.is_empty() && s.len() <= 64)
             .map(str::to_string)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+        if req_val.get("action").and_then(Value::as_str) == Some("unload") {
+            let unloaded = engine_slot.take().is_some();
+            if unloaded {
+                crate::ort_runtime::trim_process_memory();
+            }
+            emit_json_line(
+                &mut out,
+                &json!({
+                    "event": "unloaded",
+                    "id": req_id,
+                    "unloaded": unloaded,
+                }),
+            );
+            emit_json_line(&mut out, &json!({ "event": "complete", "id": req_id }));
+            continue;
+        }
+
         match execute_worker_request(
             home,
             &variant,
@@ -4597,6 +4677,15 @@ const VOICES_JSON_FALLBACK_URL: &str =
     "https://raw.githubusercontent.com/pnnbao97/VieNeu-TTS/main/src/vieneu/assets/voices_v3_turbo.json";
 
 pub const ORT_RELEASE_VERSION: &str = "1.31.1";
+pub const ORT_MACOS_X86_64_VERSION: &str = "1.23.2";
+
+fn active_ort_release_version() -> &'static str {
+    if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        ORT_MACOS_X86_64_VERSION
+    } else {
+        ORT_RELEASE_VERSION
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrtDownloadFlavor {
@@ -4743,39 +4832,74 @@ async fn download_url_streaming(
     Ok((written, hex::encode(hasher.finalize())))
 }
 
-fn ort_release_asset_name(flavor: OrtDownloadFlavor) -> Result<String, String> {
-    let ver = ORT_RELEASE_VERSION;
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        let name = match flavor {
-            OrtDownloadFlavor::Cpu | OrtDownloadFlavor::Auto => {
-                format!("onnxruntime-win-x64-{ver}.zip")
+fn ort_release_asset_for_target(
+    target_os: &str,
+    target_arch: &str,
+    flavor: OrtDownloadFlavor,
+) -> Result<(&'static str, String), String> {
+    if flavor == OrtDownloadFlavor::None {
+        return Err("ORT download disabled".to_string());
+    }
+    match (target_os, target_arch) {
+        ("windows", "x86_64") => {
+            let ver = ORT_RELEASE_VERSION;
+            let name = match flavor {
+                OrtDownloadFlavor::Cpu | OrtDownloadFlavor::Auto => {
+                    format!("onnxruntime-win-x64-{ver}.zip")
+                }
+                OrtDownloadFlavor::Cuda12 => format!("onnxruntime-win-x64-gpu_cuda12-{ver}.zip"),
+                OrtDownloadFlavor::Cuda13 => format!("onnxruntime-win-x64-gpu_cuda13-{ver}.zip"),
+                OrtDownloadFlavor::None => unreachable!(),
+            };
+            Ok((ver, name))
+        }
+        ("linux", "x86_64") => {
+            let ver = ORT_RELEASE_VERSION;
+            let name = match flavor {
+                OrtDownloadFlavor::Cpu | OrtDownloadFlavor::Auto => {
+                    format!("onnxruntime-linux-x64-{ver}.tgz")
+                }
+                OrtDownloadFlavor::Cuda12 => format!("onnxruntime-linux-x64-gpu_cuda12-{ver}.tgz"),
+                OrtDownloadFlavor::Cuda13 => format!("onnxruntime-linux-x64-gpu_cuda13-{ver}.tgz"),
+                OrtDownloadFlavor::None => unreachable!(),
+            };
+            Ok((ver, name))
+        }
+        ("macos", "aarch64") => {
+            let ver = ORT_RELEASE_VERSION;
+            match flavor {
+                OrtDownloadFlavor::Cpu | OrtDownloadFlavor::Auto => {
+                    Ok((ver, format!("onnxruntime-osx-arm64-{ver}.tgz")))
+                }
+                OrtDownloadFlavor::Cuda12 | OrtDownloadFlavor::Cuda13 => Err(
+                    "macOS không hỗ trợ gói ONNX Runtime CUDA; hãy dùng `--ort cpu` hoặc `--ort auto`."
+                        .to_string(),
+                ),
+                OrtDownloadFlavor::None => unreachable!(),
             }
-            OrtDownloadFlavor::Cuda12 => format!("onnxruntime-win-x64-gpu_cuda12-{ver}.zip"),
-            OrtDownloadFlavor::Cuda13 => format!("onnxruntime-win-x64-gpu_cuda13-{ver}.zip"),
-            OrtDownloadFlavor::None => return Err("ORT download disabled".to_string()),
-        };
-        return Ok(name);
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        let name = match flavor {
-            OrtDownloadFlavor::Cpu | OrtDownloadFlavor::Auto => {
-                format!("onnxruntime-linux-x64-{ver}.tgz")
+        }
+        ("macos", "x86_64") => {
+            let ver = ORT_MACOS_X86_64_VERSION;
+            match flavor {
+                OrtDownloadFlavor::Cpu | OrtDownloadFlavor::Auto => {
+                    Ok((ver, format!("onnxruntime-osx-x86_64-{ver}.tgz")))
+                }
+                OrtDownloadFlavor::Cuda12 | OrtDownloadFlavor::Cuda13 => Err(
+                    "macOS không hỗ trợ gói ONNX Runtime CUDA; hãy dùng `--ort cpu` hoặc `--ort auto`."
+                        .to_string(),
+                ),
+                OrtDownloadFlavor::None => unreachable!(),
             }
-            OrtDownloadFlavor::Cuda12 => format!("onnxruntime-linux-x64-gpu_cuda12-{ver}.tgz"),
-            OrtDownloadFlavor::Cuda13 => format!("onnxruntime-linux-x64-gpu_cuda13-{ver}.tgz"),
-            OrtDownloadFlavor::None => return Err("ORT download disabled".to_string()),
-        };
-        return Ok(name);
+        }
+        _ => Err(
+            "Không có gói ONNX Runtime tự động cho kiến trúc CPU/HĐH này; hãy thiết lập ORT_DYLIB_PATH."
+                .to_string(),
+        ),
     }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        let _ = flavor;
-        return Ok(format!("onnxruntime-osx-arm64-{ver}.tgz"));
-    }
-    #[allow(unreachable_code)]
-    Err("Không có gói ONNX Runtime tự động cho kiến trúc CPU/HĐH này; hãy thiết lập ORT_DYLIB_PATH.".to_string())
+}
+
+fn ort_release_asset(flavor: OrtDownloadFlavor) -> Result<(&'static str, String), String> {
+    ort_release_asset_for_target(std::env::consts::OS, std::env::consts::ARCH, flavor)
 }
 
 fn is_ort_runtime_file(file_name: &str) -> bool {
@@ -4922,14 +5046,14 @@ async fn ensure_ort_runtime_downloaded(
     {
         return Ok(Vec::new());
     }
-    let asset = ort_release_asset_name(flavor)?;
+    let (ort_ver, asset) = ort_release_asset(flavor)?;
     let runtime_dir = home.join("runtime");
     std::fs::create_dir_all(&runtime_dir)
         .map_err(|e| format!("Không tạo được thư mục runtime/: {e}"))?;
     let url = format!(
-        "https://github.com/microsoft/onnxruntime/releases/download/v{ORT_RELEASE_VERSION}/{asset}"
+        "https://github.com/microsoft/onnxruntime/releases/download/v{ort_ver}/{asset}"
     );
-    eprintln!("[download] ONNX Runtime v{ORT_RELEASE_VERSION} :: {asset}");
+    eprintln!("[download] ONNX Runtime v{ort_ver} :: {asset}");
     let archive_path = runtime_dir.join(format!("{asset}.download"));
     let _ = download_url_streaming(client, &url, &archive_path, None).await?;
     let extracted = if asset.ends_with(".zip") {
@@ -5102,7 +5226,7 @@ pub async fn download_models_with_options(
         "baseModel": VOICE_MODEL,
         "baseRevision": VOICE_REVISION,
         "codecRevision": CODEC_REVISION,
-        "ortVersion": ORT_RELEASE_VERSION,
+        "ortVersion": active_ort_release_version(),
         "ortExtracted": ort_extracted,
         "sampleRate": VOICE_SAMPLE_RATE,
         "verifiedAt": Utc::now().to_rfc3339(),
@@ -5251,6 +5375,69 @@ mod tests {
 
         let (frames, feats) = kaldi_fbank(&decoded, 80, KaldiWindow::Povey);
         assert!(frames >= 5 && feats.len() == frames * 80);
+    }
+
+    #[test]
+    fn test_ci_ort_release_asset_and_dylib_discovery() {
+        assert_eq!(
+            ort_release_asset_for_target("windows", "x86_64", OrtDownloadFlavor::Auto).unwrap(),
+            (ORT_RELEASE_VERSION, format!("onnxruntime-win-x64-{ORT_RELEASE_VERSION}.zip"))
+        );
+        assert_eq!(
+            ort_release_asset_for_target("windows", "x86_64", OrtDownloadFlavor::Cuda12).unwrap(),
+            (
+                ORT_RELEASE_VERSION,
+                format!("onnxruntime-win-x64-gpu_cuda12-{ORT_RELEASE_VERSION}.zip")
+            )
+        );
+        assert_eq!(
+            ort_release_asset_for_target("linux", "x86_64", OrtDownloadFlavor::Cpu).unwrap(),
+            (ORT_RELEASE_VERSION, format!("onnxruntime-linux-x64-{ORT_RELEASE_VERSION}.tgz"))
+        );
+        assert_eq!(
+            ort_release_asset_for_target("macos", "aarch64", OrtDownloadFlavor::Auto).unwrap(),
+            (ORT_RELEASE_VERSION, format!("onnxruntime-osx-arm64-{ORT_RELEASE_VERSION}.tgz"))
+        );
+        assert_eq!(
+            ort_release_asset_for_target("macos", "x86_64", OrtDownloadFlavor::Auto).unwrap(),
+            (
+                ORT_MACOS_X86_64_VERSION,
+                format!("onnxruntime-osx-x86_64-{ORT_MACOS_X86_64_VERSION}.tgz")
+            )
+        );
+        assert!(ort_release_asset_for_target("macos", "x86_64", OrtDownloadFlavor::Cuda12).is_err());
+        assert!(ort_release_asset_for_target("macos", "aarch64", OrtDownloadFlavor::Cuda13).is_err());
+        assert!(ort_release_asset_for_target("windows", "x86_64", OrtDownloadFlavor::None).is_err());
+
+        assert!(crate::ort_runtime::is_versioned_unix_ort_lib(
+            "libonnxruntime.1.23.2.dylib",
+            "macos"
+        ));
+        assert!(crate::ort_runtime::is_versioned_unix_ort_lib(
+            "libonnxruntime.so.1.31.1",
+            "linux"
+        ));
+        assert!(!crate::ort_runtime::is_versioned_unix_ort_lib(
+            "libonnxruntime_providers_cuda.so",
+            "linux"
+        ));
+
+        let tmp_home =
+            std::env::temp_dir().join(format!("vieneu-ort-discover-{}", uuid::Uuid::new_v4()));
+        let rt_dir = tmp_home.join("runtime");
+        std::fs::create_dir_all(&rt_dir).expect("create temp runtime dir");
+        let dummy_name = if cfg!(target_os = "windows") {
+            "onnxruntime.dll"
+        } else if cfg!(target_os = "macos") {
+            "libonnxruntime.1.23.2.dylib"
+        } else {
+            "libonnxruntime.so.1.31.1"
+        };
+        let dummy_lib = rt_dir.join(dummy_name);
+        std::fs::write(&dummy_lib, b"stub").expect("write dummy ort lib");
+        let resolved = crate::ort_runtime::resolve_onnxruntime_lib(&tmp_home);
+        let _ = std::fs::remove_dir_all(&tmp_home);
+        assert_eq!(resolved, Some(dummy_lib));
     }
 
     #[test]

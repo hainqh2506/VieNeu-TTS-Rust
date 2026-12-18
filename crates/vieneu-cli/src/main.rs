@@ -9,14 +9,14 @@ use std::{
     time::Instant,
 };
 use vieneu_tts::{
-    DownloadOptions, ModelVariant, OrtDownloadFlavor, SeaG2pPipeline, SynthParams,
-    VOICE_SAMPLE_RATE, VieNeuEngine, VieNeuTokenizer, VoiceProfile, cpu_threads,
+    DEFAULT_IDLE_TIMEOUT_SECS, DownloadOptions, ModelVariant, OrtDownloadFlavor, SeaG2pPipeline,
+    SynthParams, VOICE_SAMPLE_RATE, VieNeuEngine, VieNeuTokenizer, VoiceProfile, cpu_threads,
     default_base_checkpoint_dir, default_codec_dir, default_enhanced_checkpoint_dir,
     download_models_with_options, has_cuda_onnx_provider, load_preset_voice_catalog,
     max_expected_frames, normalize_to_chunks_v3_with_gaps, phonemize_text_with_emotions,
     preclean_models_dir, resolve_ffmpeg, resolve_home, resolve_onnxruntime_lib,
-    resolve_preset_voices_json, resolve_sea_g2p_dict, run_worker_stdio, syllable_count,
-    vietnamese_to_slug, write_wav_pcm16_mono,
+    resolve_preset_voices_json, resolve_sea_g2p_dict, run_worker_stdio_with_idle_timeout,
+    syllable_count, vietnamese_to_slug, write_wav_pcm16_mono,
 };
 
 fn print_usage() {
@@ -28,14 +28,14 @@ CÁCH DÙNG:
 
 CÁC LỆNH:
   serve      Khởi chạy HTTP API Server chuẩn OpenAI (/v1/audio/speech, streaming, voice clone)
-  download   Tải model từ HuggingFace + sea_g2p.bin + ONNX Runtime v1.31.1 (không cần Python)
+  download   Tải model từ HuggingFace + sea_g2p.bin + ONNX Runtime (v1.31.1 / macOS Intel v1.23.2) (không cần Python)
   info       Kiểm tra đường dẫn home, ONNX Runtime CUDA GPU và trạng thái model
   voices     Liệt kê 25 giọng có sẵn (hỗ trợ lọc --region/--gender/--style/--json) & giọng clone đã lưu
   g2p        Chuẩn hoá văn bản, chia đoạn, phiên âm IPA và mã hoá token BPE
   speak      Tổng hợp giọng đọc (batch) ra tệp WAV 48 kHz mono
   stream     Tổng hợp cuốn chiếu độ trễ thấp (MOSS decode_step) ra WAV hoặc --raw-stdout
   clone      Nhân bản giọng từ tệp mẫu (.wav/.mp3/.m4a), lưu vào voices/<id>.json hoặc file rời, chấm SECS
-  worker     Chạy daemon JSON-lines qua stdin/stdout (giữ nóng model trên VRAM)
+  worker     Chạy daemon JSON-lines qua stdin/stdout (tự giải phóng RAM sau 20s nhàn rỗi)
 
 TUỲ CHỌN CHUNG:
   --home <dir>            Ghi đè thư mục gốc (mặc định tự dò VIENEU_HOME / cạnh exe / cwd)
@@ -44,6 +44,7 @@ TUỲ CHỌN CHUNG:
   --auto-download         Tự động tải model từ HuggingFace & ORT nếu thư mục models/ còn trống
   --cpu                   Ép chạy CPU (mặc định tự dùng GPU CUDA nếu sẵn sàng)
   --threads <N>           Số luồng ONNX intra-op (0 = tự động)
+  --idle-timeout <giây>   Tự giải phóng model khỏi RAM/VRAM khi nhàn rỗi (mặc định: 20; đặt 0 để không tự unload)
   --seed <u64>            Hạt giống ngẫu nhiên để tái lập kết quả
 
 VÍ DỤ NHANH:
@@ -64,8 +65,10 @@ VÍ DỤ NHANH:
   vieneu clone --ref sample.wav --id my_voice --name "Giọng Tôi" -t "Thử giọng nhân bản." -o clone.wav
   vieneu stream -v my_voice -t "Đoạn phát trực tiếp độ trễ thấp." -o stream.wav
 
-  # 6. Mở HTTP API Server chuẩn OpenAI:
+  # 6. Mở HTTP API Server chuẩn OpenAI (mặc định tự giải phóng RAM sau 20s nhàn rỗi; --idle-timeout 0 để giữ luôn):
   vieneu serve --host 127.0.0.1 --port 8080
+  vieneu serve --host 127.0.0.1 --port 8080 --idle-timeout 120
+  vieneu serve --host 127.0.0.1 --port 8080 --idle-timeout 0
 "#,
         ver = env!("CARGO_PKG_VERSION")
     );
@@ -77,6 +80,7 @@ struct CommonOpts {
     want_cuda: bool,
     auto_download: bool,
     threads: usize,
+    idle_timeout_secs: u64,
     seed: Option<u64>,
     params: SynthParams,
 }
@@ -87,12 +91,18 @@ impl Default for CommonOpts {
             .ok()
             .and_then(|s| ModelVariant::from_label(&s).ok())
             .unwrap_or_default();
+        let idle_timeout_secs = std::env::var("VIENEU_IDLE_TIMEOUT")
+            .or_else(|_| std::env::var("VIENEU_IDLE_TIMEOUT_SECS"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS);
         Self {
             home_override: None,
             variant,
             want_cuda: true,
             auto_download: false,
             threads: 0,
+            idle_timeout_secs,
             seed: None,
             params: SynthParams::default(),
         }
@@ -144,6 +154,16 @@ fn try_parse_common(
                 .parse()
                 .map_err(|_| "--threads phải là số nguyên không âm.".to_string())?;
             common.threads = v;
+            Ok(true)
+        }
+        "--idle-timeout" => {
+            let v: u64 = next_val(args, i, "--idle-timeout")?
+                .parse()
+                .map_err(|_| {
+                    "--idle-timeout phải là số giây nguyên không âm (mặc định: 20, đặt 0 để không tự unload)."
+                        .to_string()
+                })?;
+            common.idle_timeout_secs = v;
             Ok(true)
         }
         "--seed" => {
@@ -977,6 +997,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         want_cuda: common.want_cuda,
         threads: common.threads,
         api_key,
+        idle_timeout_secs: common.idle_timeout_secs,
     }))
 }
 
@@ -991,7 +1012,12 @@ fn cmd_worker(args: &[String]) -> Result<i32, String> {
     }
     let home = resolve_home(common.home_override.as_deref());
     ensure_models_if_requested(&home, &common)?;
-    Ok(run_worker_stdio(&home, common.variant, common.want_cuda))
+    Ok(run_worker_stdio_with_idle_timeout(
+        &home,
+        common.variant,
+        common.want_cuda,
+        common.idle_timeout_secs,
+    ))
 }
 
 fn cmd_download(args: &[String]) -> Result<(), String> {
@@ -1109,6 +1135,37 @@ fn finish(res: Result<(), String>) -> ExitCode {
         Err(e) => {
             eprintln!("[lỗi] {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn test_idle_timeout_default_custom_zero_and_invalid() {
+        let mut opts = CommonOpts::default();
+        if std::env::var("VIENEU_IDLE_TIMEOUT").is_err()
+            && std::env::var("VIENEU_IDLE_TIMEOUT_SECS").is_err()
+        {
+            assert_eq!(opts.idle_timeout_secs, 20);
+        }
+
+        let args_custom: Vec<String> = vec!["--idle-timeout".into(), "45".into()];
+        let mut i = 0;
+        assert!(try_parse_common(&args_custom, &mut i, &mut opts).unwrap());
+        assert_eq!(opts.idle_timeout_secs, 45);
+
+        let args_zero: Vec<String> = vec!["--idle-timeout".into(), "0".into()];
+        let mut i = 0;
+        assert!(try_parse_common(&args_zero, &mut i, &mut opts).unwrap());
+        assert_eq!(opts.idle_timeout_secs, 0);
+
+        for bad in ["-1", "abc"] {
+            let args_bad: Vec<String> = vec!["--idle-timeout".into(), bad.into()];
+            let mut i = 0;
+            assert!(try_parse_common(&args_bad, &mut i, &mut opts).is_err());
         }
     }
 }

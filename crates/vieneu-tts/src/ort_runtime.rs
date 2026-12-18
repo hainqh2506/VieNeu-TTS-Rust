@@ -49,9 +49,7 @@ pub enum KaldiWindow {
 fn looks_like_home(dir: &Path) -> bool {
     dir.join("models").is_dir()
         || dir.join("assets").join("voices_v3_turbo.json").is_file()
-        || ort_lib_candidates_in(&dir.join("runtime"))
-            .into_iter()
-            .any(|p| p.is_file())
+        || find_ort_lib_in_dir(&dir.join("runtime")).is_some()
 }
 
 fn ort_lib_filenames() -> &'static [&'static str] {
@@ -64,6 +62,7 @@ fn ort_lib_filenames() -> &'static [&'static str] {
         &[
             "libonnxruntime.dylib",
             "libonnxruntime.1.31.1.dylib",
+            "libonnxruntime.1.23.2.dylib",
             "libonnxruntime.1.dylib",
         ]
     }
@@ -75,6 +74,44 @@ fn ort_lib_filenames() -> &'static [&'static str] {
             "libonnxruntime.so.1",
         ]
     }
+}
+
+pub(crate) fn is_versioned_unix_ort_lib(file_name: &str, target_os: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if !lower.starts_with("libonnxruntime.") || lower.contains("providers_") {
+        return false;
+    }
+    match target_os {
+        "macos" => lower.ends_with(".dylib"),
+        "windows" => false,
+        _ => lower.contains(".so."),
+    }
+}
+
+fn find_ort_lib_in_dir(dir: &Path) -> Option<PathBuf> {
+    for cand in ort_lib_candidates_in(dir) {
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    let mut matches: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if is_versioned_unix_ort_lib(name, std::env::consts::OS) {
+            matches.push((name.to_string(), path));
+        }
+    }
+    matches.sort_by(|a, b| b.0.cmp(&a.0));
+    matches.into_iter().next().map(|(_, p)| p)
 }
 
 fn ort_cuda_provider_filename() -> &'static str {
@@ -142,8 +179,8 @@ pub fn resolve_home(override_home: Option<&Path>) -> PathBuf {
 // 2. Standalone ONNX Runtime & CUDA/cuDNN DLL Discovery
 // ============================================================================
 
-/// Resolves standalone ONNX Runtime shared library (API 31 / 1.31.x) across
-/// Windows (`onnxruntime.dll`), Linux (`libonnxruntime.so`), and macOS (`libonnxruntime.dylib`).
+/// Resolves standalone ONNX Runtime shared library (API 31 / 1.31.x, or API 23 / 1.23.x on macOS Intel)
+/// across Windows (`onnxruntime.dll`), Linux (`libonnxruntime.so`), and macOS (`libonnxruntime.dylib`).
 pub fn resolve_onnxruntime_lib(home: &Path) -> Option<PathBuf> {
     if let Ok(cfg) = std::env::var("ORT_DYLIB_PATH") {
         let p = PathBuf::from(cfg.trim());
@@ -159,10 +196,8 @@ pub fn resolve_onnxruntime_lib(home: &Path) -> Option<PathBuf> {
         }
     }
     for dir in search_dirs {
-        for cand in ort_lib_candidates_in(&dir) {
-            if cand.is_file() {
-                return Some(cand);
-            }
+        if let Some(found) = find_ort_lib_in_dir(&dir) {
+            return Some(found);
         }
     }
     None
@@ -260,14 +295,15 @@ pub fn get_ort_env(home: &Path) -> Result<&'static Environment, String> {
     static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
     let res = ORT_ENV.get_or_init(|| {
         ensure_cuda_dll_search_path(home);
-        let dll = resolve_onnxruntime_dll(home).ok_or_else(|| {
+        let primary_lib = ort_lib_filenames()[0];
+        let dll = resolve_onnxruntime_lib(home).ok_or_else(|| {
             format!(
-                "Không tìm thấy onnxruntime.dll tại {}/runtime/onnxruntime.dll (hoặc ORT_DYLIB_PATH).",
+                "Không tìm thấy {primary_lib} tại {}/runtime/{primary_lib} (hoặc ORT_DYLIB_PATH).",
                 home.display()
             )
         })?;
         let builder = ort::init_from(&dll)
-            .map_err(|e| format!("Không nạp được onnxruntime.dll ({}): {e}", dll.display()))?;
+            .map_err(|e| format!("Không nạp được {primary_lib} ({}): {e}", dll.display()))?;
         builder
             .with_name("vieneu-rs-onnx")
             .build()
@@ -662,6 +698,43 @@ impl Drop for WinJobObject {
                 CloseHandle(self.handle as HANDLE);
             }
             self.handle = 0;
+        }
+    }
+}
+
+/// Hints the OS C/system heap allocator to return freed memory pages back to the OS kernel
+/// immediately after dropping ONNX Runtime sessions and model weight buffers.
+pub fn trim_process_memory() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+        // SAFETY: `GetProcessHeap` returns the current process heap handle; `HeapCompact` with
+        // flags=0 coalesces and decommits unused free blocks safely.
+        unsafe {
+            let heap = GetProcessHeap();
+            if !heap.is_null() {
+                let _ = HeapCompact(heap, 0);
+            }
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: Standard glibc function releasing free heap pages back to the kernel.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
+        }
+        // SAFETY: Standard libSystem malloc API; NULL zone relieves all process malloc zones.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
         }
     }
 }
