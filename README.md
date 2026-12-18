@@ -1,11 +1,20 @@
 # VieNeu-TTS-Rust
 
+[![CI](https://github.com/vuisme/VieNeu-TTS-Rust/actions/workflows/ci.yml/badge.svg)](https://github.com/vuisme/VieNeu-TTS-Rust/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/vuisme/VieNeu-TTS-Rust?color=f97316&label=Release)](https://github.com/vuisme/VieNeu-TTS-Rust/releases/latest)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-22d3ee.svg)](LICENSE)
+[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-10b981.svg)](https://github.com/vuisme/VieNeu-TTS-Rust/releases/latest)
+
+![VieNeu-TTS-Rust — Động cơ Giọng đọc AI Tiếng Việt 48 kHz & Nhân bản Giọng Thuần Rust](./docs/images/hero-4k.png)
+
 **VieNeu-TTS v3 Turbo thuần Rust — Không Python, không PyTorch.**
 Thư viện Rust (`vieneu-tts`), CLI dòng lệnh (`vieneu`) và **HTTP API chuẩn OpenAI** (`vieneu serve`) cho tổng hợp tiếng nói tiếng Việt **48 kHz** với **25 giọng 3 miền Bắc · Trung · Nam** & **Zero-Shot Voice Cloning**, chạy trực tiếp trên **ONNX Runtime (CUDA GPU & CPU)** kèm trình tải model trực tiếp từ **HuggingFace**.
 
 ---
 
 ## 1. So sánh hiệu năng & kiến trúc với Python `vieneu` gốc
+
+![VieNeu-TTS-Rust — So sánh thực chiến Rust vs Python gốc & 4 tính năng nổi bật](./docs/images/benchmark-4k.png)
 
 Đo thực tế trên cùng cấu hình: **Intel Core Gen 13 (6 luồng) + NVIDIA GeForce RTX 3060 12 GB**, Windows 11 x64, cùng đồ thị ONNX v3 Turbo, giọng **Hải Đăng**, tần số lấy mẫu **48 kHz mono**, câu mẫu tiếng Việt dài **~4.8 giây**:
 
@@ -54,22 +63,83 @@ Thư viện Rust (`vieneu-tts`), CLI dòng lệnh (`vieneu`) và **HTTP API chu�
 
 ---
 
-## 3. Cài đặt & Chạy nhanh
+## 3. Cài đặt & Hướng dẫn chạy nhanh (macOS · Linux · Windows)
 
-### Cách A: Tải bản dựng sẵn từ GitHub Releases
-1. Tải gói `vieneu-<os>-<arch>.zip` (Windows) hoặc `.tar.gz` (Linux/macOS) từ mục **Releases** và giải nén (đã kèm sẵn `onnxruntime` CPU và bộ 25 giọng tại `assets/voices_v3_turbo.json`).
-2. Tải model gốc mặc định từ HuggingFace bằng **1 lệnh duy nhất** (không cần Python hay `HF_TOKEN`):
-   ```bash
-   # Tải model gốc (Base) + Codec MOSS + từ điển sea_g2p.bin
-   ./vieneu download
+Mọi gói phát hành trên [GitHub Releases](https://github.com/vuisme/VieNeu-TTS-Rust/releases/latest) đã đóng gói sẵn binary `vieneu`, thư viện `ONNX Runtime` CPU và danh mục **25 giọng Việt 3 miền** (`assets/voices_v3_turbo.json`) — bạn chỉ cần giải nén và gõ `download` để tải model gốc miễn phí từ HuggingFace (không cần Python, không cần `HF_TOKEN`).
 
-   # Nếu máy có GPU NVIDIA (CUDA 12 hoặc CUDA 13), tải thêm ONNX Runtime CUDA provider:
-   ./vieneu download --ort cuda12
-   # hoặc:
-   ./vieneu download --ort cuda13
-   ```
+### 🍎 macOS (Apple Silicon M1 / M2 / M3 / M4)
 
-### Cách B: Build trực tiếp từ mã nguồn
+```bash
+# 1. Tải bản dựng sẵn cho macOS Apple Silicon & giải nén
+curl -fLO https://github.com/vuisme/VieNeu-TTS-Rust/releases/latest/download/vieneu-macos-arm64.tar.gz
+tar -xzf vieneu-macos-arm64.tar.gz && cd vieneu-macos-arm64
+xattr -dr com.apple.quarantine . 2>/dev/null || true   # Gỡ chặn Gatekeeper nếu tải qua trình duyệt
+
+# 2. Tải model gốc miễn phí + Codec 48 kHz + sea_g2p.bin từ HuggingFace
+./vieneu download
+
+# 3. Đọc thử & phát âm thanh ngay trên loa Mac (afplay có sẵn trên macOS)
+./vieneu speak -v hai_dang -t "Xin chào, đây là giọng tiếng Việt chạy trực tiếp trên máy Mac!" -o hello.wav && afplay hello.wav
+
+# 4. (Tuỳ chọn) Nhân bản giọng từ đoạn mẫu 3.5–5 giây & nghe thử
+./vieneu clone --ref sample_4s.wav --id giong_toi -t "Thử nhân bản giọng nói trên macOS." -o cloned.wav && afplay cloned.wav
+
+# 5. (Tuỳ chọn) Mở máy chủ HTTP API chuẩn OpenAI tại cổng 8080
+./vieneu serve --host 127.0.0.1 --port 8080
+```
+
+> **Mẹo trên macOS:**
+> - File `.wav` chạy **100% thuần Rust** không cần cài thêm gì. Nếu muốn nhân bản giọng từ `.mp3`/`.m4a` hoặc trả `mp3`/`opus` qua HTTP API, cài thêm FFmpeg: `brew install ffmpeg`.
+> - Máy Mac chip **Intel (`x86_64`)** có thể chạy qua Rosetta 2 hoặc build trực tiếp từ mã nguồn theo **Cách B** bên dưới.
+
+### 🐧 Linux (`x86_64` — Ubuntu / Debian / Arch / RHEL / WSL2)
+
+```bash
+# 1. Tải bản dựng sẵn cho Linux x86_64 & giải nén
+curl -fLO https://github.com/vuisme/VieNeu-TTS-Rust/releases/latest/download/vieneu-linux-x86_64.tar.gz
+tar -xzf vieneu-linux-x86_64.tar.gz && cd vieneu-linux-x86_64 && chmod +x ./vieneu
+
+# 2A. Tải model gốc miễn phí (dùng sẵn ONNX Runtime CPU đi kèm)
+./vieneu download
+
+# 2B. HOẶC nếu máy có GPU NVIDIA: tải thêm ONNX Runtime CUDA 12 / CUDA 13 & kiểm tra GPU
+./vieneu download --ort cuda12   # hoặc: ./vieneu download --ort cuda13
+./vieneu info
+
+# 3. Tổng hợp giọng đọc 48 kHz (nghe thử bằng `aplay hello.wav` hoặc `ffplay -nodisp -autoexit hello.wav`)
+./vieneu speak -v hai_dang -t "Xin chào, đây là giọng tiếng Việt thuần Rust trên Linux!" -o hello.wav
+
+# 4. (Tuỳ chọn) Nhân bản giọng từ tệp mẫu 3.5–5 giây
+./vieneu clone --ref sample_4s.wav --id giong_toi -t "Thử nhân bản giọng nói trên Linux." -o cloned.wav
+
+# 5. Mở máy chủ HTTP API chuẩn OpenAI (sẵn sàng cho server / production)
+./vieneu serve --host 0.0.0.0 --port 8080
+```
+
+> **Mẹo trên Linux:**
+> - Nếu muốn hỗ trợ thêm đầu vào `.mp3`/`.m4a` khi clone giọng hoặc xuất `mp3`/`opus` qua API: `sudo apt-get update && sudo apt-get install -y ffmpeg` (Ubuntu/Debian).
+> - Khi dùng `--ort cuda12` hoặc `--ort cuda13`, đảm bảo driver NVIDIA & thư viện CUDA/cuDNN tương ứng đã cài trên hệ thống (nếu thiếu CUDA, `vieneu` sẽ tự fallback mượt sang CPU).
+
+### 🪟 Windows (`x86_64` — PowerShell)
+
+```powershell
+# 1. Tải bản dựng sẵn cho Windows x64 & giải nén
+Invoke-WebRequest -Uri "https://github.com/vuisme/VieNeu-TTS-Rust/releases/latest/download/vieneu-windows-x86_64.zip" -OutFile "vieneu-win.zip"
+Expand-Archive -Path "vieneu-win.zip" -DestinationPath "vieneu" -Force
+Set-Location "vieneu"
+
+# 2. Tải model gốc miễn phí (thêm `--ort cuda12` hoặc `--ort cuda13` nếu máy có GPU NVIDIA)
+.\vieneu.exe download
+
+# 3. Tổng hợp giọng đọc 48 kHz & mở nghe ngay
+.\vieneu.exe speak -v hai_dang -t "Xin chào từ VieNeu Rust trên Windows!" -o hello.wav
+Start-Process .\hello.wav
+
+# 4. (Tuỳ chọn) Mở máy chủ HTTP API chuẩn OpenAI tại cổng 8080
+.\vieneu.exe serve --host 127.0.0.1 --port 8080
+```
+
+### Cách B: Build trực tiếp từ mã nguồn (macOS / Linux / Windows)
 Yêu cầu: Rust `1.85+` (Edition 2024).
 
 ```bash
@@ -354,6 +424,8 @@ VieNeu-TTS-Rust/
 │   ├── sea-g2p/                   # Chuẩn hoá văn bản & G2P tiếng Việt thuần Rust
 │   ├── vieneu-tts/                # Thư viện suy luận, Voice Cloning & trình tải HuggingFace/ORT
 │   └── vieneu-cli/                # Binary CLI (`vieneu`) + HTTP API Server (`vieneu serve`)
+├── docs/
+│   └── images/                    # Ảnh bìa Hero 4K & bảng so sánh hiệu năng 4K
 ├── Cargo.toml
 ├── LICENSE                        # Apache License 2.0
 └── README.md
