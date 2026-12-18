@@ -33,6 +33,24 @@ Thư viện Rust (`vieneu-tts`), CLI dòng lệnh (`vieneu`) và **HTTP API chu�
 
 > **\*Ghi chú khách quan:** Ở chế độ tổng hợp Batch không stream trên GPU, bản Python PyTorch tận dụng nhân Tensor Cores `BF16` nên đạt `0.53 s` (`RTF 0.108`) so với `1.40 s` (`RTF 0.292`) của đồ thị ONNX `FP32` hiện tại (cả 2 checkpoint `base` và `enhanced` dùng chung kiến trúc đồ thị ONNX nên tốc độ suy luận tương đương nhau). Đổi lại, **VieNeu-TTS-Rust** vượt trội mạnh ở **khởi động lạnh nhanh hơn 3.0×**, **Streaming TTFA nhanh hơn 3.9× (`154 ms` vs `607 ms`, qua HTTP thực đo `166 ms`)**, **Streaming RTF nhanh hơn 2.1×**, **ONNX CPU nhanh hơn 1.72×–2.15×**, gọn nhẹ trong 1 binary ~11 MB và không cần cài đặt môi trường Python/PyTorch ~5.5 GB.
 
+### 🎧 Nghe đối chiếu trực tiếp 4 mẫu âm thanh thực tế (48 kHz WAV — giọng Hải Đăng)
+
+Cả 4 mẫu dưới đây đều được tổng hợp trên cùng máy (**RTX 3060 12 GB + Intel Core Gen 13**), cùng checkpoint mặc định [`pnnbao-ump/VieNeu-TTS-v3-Turbo`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo), cùng giọng **Hải Đăng**, `seed = 42`, `temperature = 0.8, top_k = 25, top_p = 0.95, repetition_penalty = 1.2`, cho cùng một câu tiếng Việt:
+> *"Xin chào các bạn, đây là bản thu tiếng Việt bốn mươi tám kilôhéc để so sánh trực tiếp chất lượng âm thanh giữa bốn chế độ chạy."*
+
+| # | Chế độ chạy | Nghe / Tải mẫu (48 kHz WAV) | Độ chính xác trọng số | Thời lượng | Độ giống giọng gốc (`SECS`) |
+| :-: | :--- | :--- | :--- | :---: | :---: |
+| 1 | **VieNeu-TTS-Rust (ONNX CUDA)** | [🔊 Tải / Nghe WAV](https://github.com/vuisme/VieNeu-TTS-Rust/raw/main/examples/compare/1_rust_onnx_cuda.wav) (`examples/compare/1_rust_onnx_cuda.wav`) | Backbone `FP32` + Acoustic `INT8` + MOSS ONNX | `6.24 s` (`585 KB`) | **`0.884`** |
+| 2 | **VieNeu-TTS-Rust (ONNX CPU)** | [🔊 Tải / Nghe WAV](https://github.com/vuisme/VieNeu-TTS-Rust/raw/main/examples/compare/2_rust_onnx_cpu.wav) (`examples/compare/2_rust_onnx_cpu.wav`) | Backbone `FP32` + Acoustic `INT8` + MOSS ONNX | `5.68 s` (`533 KB`) | `0.832` |
+| 3 | **Python `vieneu` (PyTorch CUDA)** | [🔊 Tải / Nghe WAV](https://github.com/vuisme/VieNeu-TTS-Rust/raw/main/examples/compare/3_python_pytorch_cuda.wav) (`examples/compare/3_python_pytorch_cuda.wav`) | Backbone `BF16` + Acoustic `BF16` + MOSS PyTorch | `6.24 s` (`585 KB`) | `0.843` |
+| 4 | **Python `vieneu` (ONNX CPU)** | [🔊 Tải / Nghe WAV](https://github.com/vuisme/VieNeu-TTS-Rust/raw/main/examples/compare/4_python_onnx_cpu.wav) (`examples/compare/4_python_onnx_cpu.wav`) | Backbone `FP32` + Acoustic `INT8` + MOSS ONNX | `6.72 s` (`630 KB`) | `0.860` |
+
+> **Phân tích đối chiếu kỹ thuật từng tầng giữa PyTorch CUDA (`BF16`) và ONNX (`CUDA` / `CPU`):**
+> - **MOSS Audio Codec 48 kHz (PyTorch CUDA vs ONNX):** Với cùng chuỗi mã RVQ 16 tầng, waveform giải mã trùng khớp **`r = 1.000000` (`SNR = 74.11 dB`)** — hoàn toàn tương đương ở mức nghe thực tế.
+> - **Semantic Backbone 12 lớp Qwen3 (PyTorch `BF16` vs ONNX `FP32` 415 MB):** Độ tương đồng vector ẩn cuối đạt **`cosine = 0.999985`**.
+> - **Acoustic Decoder 16 tầng RVQ (`vieneu_acoustic_cached.onnx`):** Trong gói `onnx_update/` thượng nguồn, 5 ma trận chiếu của Acoustic Decoder được lượng tử hoá động sang `INT8` (`DynamicQuantizeLinear` + `MatMulInteger`), cho độ tương đồng logit `0.997–0.9998` (trùng Top-1 **15/16 codebook** so với PyTorch `BF16`). Chênh lệch nhỏ ở tầng RVQ cao kết hợp với lấy mẫu ngẫu nhiên (`temperature = 0.8`) có thể tạo khác biệt nhẹ về sắc thái/độ mượt giữa từng lần sinh; chất lượng giữa **ONNX CUDA** và **ONNX CPU** tương đương nhau.
+> - *Lưu ý tránh giảm chất lượng:* Không nên dùng thư mục `onnx_int8` (lượng tử hoá cả Backbone) trên CPU thiếu tập lệnh `VNNI` (dễ bão hoà `MatMulInteger` gây méo tiếng); với Voice Cloning từ đoạn mẫu thu âm sẵn sạch, nên thử thêm `--no-denoise` để giữ nguyên 100% âm sắc gốc.
+
 ---
 
 ## 2. Các Checkpoint Model Hỗ Trợ (`Base` Mặc Định & `Enhanced` Gated Repo)
@@ -448,6 +466,8 @@ VieNeu-TTS-Rust/
 │   └── vieneu-cli/                # Binary CLI (`vieneu`) + HTTP API Server (`vieneu serve`)
 ├── docs/
 │   └── images/                    # Ảnh bìa Hero 4K & bảng so sánh hiệu năng 4K
+├── examples/
+│   └── compare/                   # 4 mẫu WAV 48 kHz đối chiếu trực tiếp Rust ONNX vs Python PyTorch
 ├── Cargo.toml
 ├── LICENSE                        # Apache License 2.0
 └── README.md
