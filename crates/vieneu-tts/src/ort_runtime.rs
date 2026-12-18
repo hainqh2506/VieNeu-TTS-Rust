@@ -63,6 +63,7 @@ fn ort_lib_filenames() -> &'static [&'static str] {
             "libonnxruntime.dylib",
             "libonnxruntime.1.31.1.dylib",
             "libonnxruntime.1.23.2.dylib",
+            "libonnxruntime.1.19.2.dylib",
             "libonnxruntime.1.dylib",
         ]
     }
@@ -699,6 +700,77 @@ impl Drop for WinJobObject {
             }
             self.handle = 0;
         }
+    }
+}
+
+/// Parses a macOS version string such as `"14.4.1"`, `"13.6"`, or `"15"` into `(major, minor)`.
+pub fn parse_macos_version_str(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('.');
+    let major: u32 = parts.next()?.trim().parse().ok()?;
+    if major < 10 {
+        return None;
+    }
+    let minor: u32 = match parts.next() {
+        Some(s) => s.trim().parse().ok()?,
+        None => 0,
+    };
+    Some((major, minor))
+}
+
+/// Returns `true` when the macOS version is `14.4` (Sonoma 14.4) or newer, where `CoreML.framework`
+/// exports `MLComputePlan` and `MLOptimizationHints` required by ONNX Runtime `>= 1.21` macOS dylibs.
+pub fn macos_supports_coreml_14_4(ver: Option<(u32, u32)>) -> bool {
+    matches!(ver, Some((maj, min)) if maj > 14 || (maj == 14 && min >= 4))
+}
+
+/// Detects the running macOS `(major, minor)` version via `sw_vers -productVersion` (with
+/// `SystemVersion.plist` fallback). Respects `VIENEU_MACOS_VERSION` override when set.
+pub fn detect_macos_version() -> Option<(u32, u32)> {
+    if let Ok(env_ver) = std::env::var("VIENEU_MACOS_VERSION") {
+        let trimmed = env_ver.trim();
+        if !trimmed.is_empty() {
+            return parse_macos_version_str(trimmed);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        static MACOS_VER: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+        *MACOS_VER.get_or_init(|| {
+            if let Ok(out) = std::process::Command::new("sw_vers")
+                .arg("-productVersion")
+                .output()
+            {
+                if out.status.success() {
+                    if let Ok(s) = std::str::from_utf8(&out.stdout) {
+                        if let Some(v) = parse_macos_version_str(s) {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+            if let Ok(plist) =
+                std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist")
+            {
+                if let Some(pos) = plist.find("ProductVersion") {
+                    let rest = &plist[pos..];
+                    if let Some(s_start) = rest.find("<string>") {
+                        let after = &rest[s_start + "<string>".len()..];
+                        if let Some(s_end) = after.find("</string>") {
+                            return parse_macos_version_str(&after[..s_end]);
+                        }
+                    }
+                }
+            }
+            None
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 

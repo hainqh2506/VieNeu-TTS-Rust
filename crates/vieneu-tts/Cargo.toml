@@ -1,6 +1,6 @@
 [package]
 name = "vieneu-tts"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Standalone pure-Rust VieNeu-TTS v3 Turbo (Enhanced & Base) inference & zero-shot voice cloning library via ONNX Runtime"
 
@@ -28,11 +28,11 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] 
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
-[target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31", "cuda"] }
 
-[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-23", "cuda"] }
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-19", "cuda"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag (e.g. v0.1.0)"
         required: false
-        default: "v0.1.1"
+        default: "v0.1.2"
 
 permissions:
   contents: write
@@ -41,14 +41,14 @@ jobs:
             artifact: vieneu-macos-arm64
             bin: vieneu
             ext: tar.gz
-            ort_version: "1.31.1"
-            ort_asset: onnxruntime-osx-arm64-1.31.1.tgz
+            ort_version: "1.19.2"
+            ort_asset: onnxruntime-osx-arm64-1.19.2.tgz
           - os: macos-15-intel
             artifact: vieneu-macos-x86_64
             bin: vieneu
             ext: tar.gz
-            ort_version: "1.23.2"
-            ort_asset: onnxruntime-osx-x86_64-1.23.2.tgz
+            ort_version: "1.19.2"
+            ort_asset: onnxruntime-osx-x86_64-1.19.2.tgz
 
     steps:
       - name: Checkout repository
@@ -100,7 +100,7 @@ jobs:
           curl -fSL "$ORT_URL" -o ort.tgz
           mkdir -p ort-tmp
           tar -xzf ort.tgz -C ort-tmp
-          find ort-tmp \( -type f -o -type l \) \( -name "*onnxruntime*.so*" -o -name "*onnxruntime*.dylib" \) -exec cp -P {} "$STAGE/runtime/" \;
+          find ort-tmp ! -path "*.dSYM*" ! -path "*/testdata/*" \( -type f -o -type l \) \( -name "*onnxruntime*.so*" -o -name "*onnxruntime*.dylib" \) -exec cp -P {} "$STAGE/runtime/" \;
 
           tar -czf "release-assets/${{ matrix.artifact }}.tar.gz" -C dist "${{ matrix.artifact }}"
 

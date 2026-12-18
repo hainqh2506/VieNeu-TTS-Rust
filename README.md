@@ -69,8 +69,8 @@ Mọi gói phát hành trên [GitHub Releases](https://github.com/vuisme/VieNeu-
 
 | Nền tảng | Kiến trúc | Tệp phát hành (GitHub Releases) | ONNX Runtime đóng gói sẵn |
 | :--- | :---: | :--- | :---: |
-| **macOS Apple Silicon (M1–M4)** | `arm64` | `vieneu-macos-arm64.tar.gz` | `v1.31.1` (CPU) |
-| **macOS Intel** | `x86_64` | `vieneu-macos-x86_64.tar.gz` | `v1.23.2` (CPU) |
+| **macOS Apple Silicon (M1–M4)** | `arm64` | `vieneu-macos-arm64.tar.gz` | `v1.19.2` (macOS 11+; `download` tự nâng lên `v1.31.1` trên macOS 14.4+) |
+| **macOS Intel** | `x86_64` | `vieneu-macos-x86_64.tar.gz` | `v1.19.2` (macOS 11+; `download` tự nâng lên `v1.23.2` trên macOS 14.4+) |
 | **Linux (Ubuntu/Debian/Arch/WSL2)** | `x86_64` | `vieneu-linux-x86_64.tar.gz` | `v1.31.1` (CPU, nâng cấp CUDA qua `--ort cuda12\|cuda13`) |
 | **Windows 10 / 11** | `x86_64` | `vieneu-windows-x86_64.zip` | `v1.31.1` (CPU, nâng cấp CUDA qua `--ort cuda12\|cuda13`) |
 
@@ -103,7 +103,7 @@ xattr -dr com.apple.quarantine . 2>/dev/null || true
 
 > **Mẹo trên macOS:**
 > - File `.wav` chạy **100% thuần Rust** không cần cài thêm gì. Nếu muốn nhân bản giọng từ `.mp3`/`.m4a` hoặc trả `mp3`/`opus` qua HTTP API, cài thêm FFmpeg: `brew install ffmpeg`.
-> - Cả **Apple Silicon (`arm64`, ONNX Runtime `v1.31.1`)** và **Mac Intel (`x86_64`, ONNX Runtime `v1.23.2`)** đều có gói dựng sẵn thuần native trên GitHub Releases và hỗ trợ tự tải đúng bản ONNX Runtime qua `./vieneu download --ort auto` khi build từ mã nguồn.
+> - **Tương thích mọi đời macOS (11 Big Sur → 15 Sequoia+):** Cả 2 gói `arm64` và `x86_64` đóng sẵn ONNX Runtime `v1.19.2` (`minos 11.0`, tránh lỗi thiếu symbol `CoreML` như `MLComputePlan` trên macOS 11–14.3). Khi chạy `./vieneu download`, chương trình tự động nhận diện phiên bản macOS thực tế: giữ `v1.19.2` nếu macOS `< 14.4`, và tự nâng lên `v1.31.1` (Apple Silicon) hoặc `v1.23.2` (Intel) trên macOS `>= 14.4`.
 
 ### 🐧 Linux (`x86_64` — Ubuntu / Debian / Arch / RHEL / WSL2)
 

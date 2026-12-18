@@ -28,7 +28,7 @@ CÁCH DÙNG:
 
 CÁC LỆNH:
   serve      Khởi chạy HTTP API Server chuẩn OpenAI (/v1/audio/speech, streaming, voice clone)
-  download   Tải model từ HuggingFace + sea_g2p.bin + ONNX Runtime (v1.31.1 / macOS Intel v1.23.2) (không cần Python)
+  download   Tải model từ HuggingFace + sea_g2p.bin + ONNX Runtime tương thích HĐH (không cần Python)
   info       Kiểm tra đường dẫn home, ONNX Runtime CUDA GPU và trạng thái model
   voices     Liệt kê 25 giọng có sẵn (hỗ trợ lọc --region/--gender/--style/--json) & giọng clone đã lưu
   g2p        Chuẩn hoá văn bản, chia đoạn, phiên âm IPA và mã hoá token BPE
@@ -376,6 +376,13 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     let custom_count = server::list_custom_voices(&home).len();
 
     println!("VieNeu-TTS-Rust v{}", env!("CARGO_PKG_VERSION"));
+    #[cfg(target_os = "macos")]
+    if let Some((maj, min)) = vieneu_tts::detect_macos_version() {
+        println!(
+            "macOS version   : {maj}.{min} (CoreML 14.4+ ABI: {})",
+            vieneu_tts::macos_supports_coreml_14_4(Some((maj, min)))
+        );
+    }
     println!("Home dir        : {}", home.display());
     println!("Default model   : {} (đổi bằng --model enhanced hoặc VIENEU_MODEL)", common.variant.model_repo_id());
     println!(

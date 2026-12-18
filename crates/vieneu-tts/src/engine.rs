@@ -4678,10 +4678,20 @@ const VOICES_JSON_FALLBACK_URL: &str =
 
 pub const ORT_RELEASE_VERSION: &str = "1.31.1";
 pub const ORT_MACOS_X86_64_VERSION: &str = "1.23.2";
+pub const ORT_MACOS_COMPAT_VERSION: &str = "1.19.2";
 
 fn active_ort_release_version() -> &'static str {
-    if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        ORT_MACOS_X86_64_VERSION
+    if cfg!(target_os = "macos") {
+        let modern = crate::ort_runtime::macos_supports_coreml_14_4(
+            crate::ort_runtime::detect_macos_version(),
+        );
+        if !modern {
+            ORT_MACOS_COMPAT_VERSION
+        } else if cfg!(target_arch = "x86_64") {
+            ORT_MACOS_X86_64_VERSION
+        } else {
+            ORT_RELEASE_VERSION
+        }
     } else {
         ORT_RELEASE_VERSION
     }
@@ -4832,10 +4842,11 @@ async fn download_url_streaming(
     Ok((written, hex::encode(hasher.finalize())))
 }
 
-fn ort_release_asset_for_target(
+fn ort_release_asset_for_target_with_macos_ver(
     target_os: &str,
     target_arch: &str,
     flavor: OrtDownloadFlavor,
+    macos_ver: Option<(u32, u32)>,
 ) -> Result<(&'static str, String), String> {
     if flavor == OrtDownloadFlavor::None {
         return Err("ORT download disabled".to_string());
@@ -4865,32 +4876,36 @@ fn ort_release_asset_for_target(
             };
             Ok((ver, name))
         }
-        ("macos", "aarch64") => {
-            let ver = ORT_RELEASE_VERSION;
-            match flavor {
-                OrtDownloadFlavor::Cpu | OrtDownloadFlavor::Auto => {
-                    Ok((ver, format!("onnxruntime-osx-arm64-{ver}.tgz")))
-                }
-                OrtDownloadFlavor::Cuda12 | OrtDownloadFlavor::Cuda13 => Err(
-                    "macOS không hỗ trợ gói ONNX Runtime CUDA; hãy dùng `--ort cpu` hoặc `--ort auto`."
-                        .to_string(),
-                ),
-                OrtDownloadFlavor::None => unreachable!(),
+        ("macos", "aarch64") => match flavor {
+            OrtDownloadFlavor::Cpu | OrtDownloadFlavor::Auto => {
+                let ver = if crate::ort_runtime::macos_supports_coreml_14_4(macos_ver) {
+                    ORT_RELEASE_VERSION
+                } else {
+                    ORT_MACOS_COMPAT_VERSION
+                };
+                Ok((ver, format!("onnxruntime-osx-arm64-{ver}.tgz")))
             }
-        }
-        ("macos", "x86_64") => {
-            let ver = ORT_MACOS_X86_64_VERSION;
-            match flavor {
-                OrtDownloadFlavor::Cpu | OrtDownloadFlavor::Auto => {
-                    Ok((ver, format!("onnxruntime-osx-x86_64-{ver}.tgz")))
-                }
-                OrtDownloadFlavor::Cuda12 | OrtDownloadFlavor::Cuda13 => Err(
-                    "macOS không hỗ trợ gói ONNX Runtime CUDA; hãy dùng `--ort cpu` hoặc `--ort auto`."
-                        .to_string(),
-                ),
-                OrtDownloadFlavor::None => unreachable!(),
+            OrtDownloadFlavor::Cuda12 | OrtDownloadFlavor::Cuda13 => Err(
+                "macOS không hỗ trợ gói ONNX Runtime CUDA; hãy dùng `--ort cpu` hoặc `--ort auto`."
+                    .to_string(),
+            ),
+            OrtDownloadFlavor::None => unreachable!(),
+        },
+        ("macos", "x86_64") => match flavor {
+            OrtDownloadFlavor::Cpu | OrtDownloadFlavor::Auto => {
+                let ver = if crate::ort_runtime::macos_supports_coreml_14_4(macos_ver) {
+                    ORT_MACOS_X86_64_VERSION
+                } else {
+                    ORT_MACOS_COMPAT_VERSION
+                };
+                Ok((ver, format!("onnxruntime-osx-x86_64-{ver}.tgz")))
             }
-        }
+            OrtDownloadFlavor::Cuda12 | OrtDownloadFlavor::Cuda13 => Err(
+                "macOS không hỗ trợ gói ONNX Runtime CUDA; hãy dùng `--ort cpu` hoặc `--ort auto`."
+                    .to_string(),
+            ),
+            OrtDownloadFlavor::None => unreachable!(),
+        },
         _ => Err(
             "Không có gói ONNX Runtime tự động cho kiến trúc CPU/HĐH này; hãy thiết lập ORT_DYLIB_PATH."
                 .to_string(),
@@ -4899,7 +4914,12 @@ fn ort_release_asset_for_target(
 }
 
 fn ort_release_asset(flavor: OrtDownloadFlavor) -> Result<(&'static str, String), String> {
-    ort_release_asset_for_target(std::env::consts::OS, std::env::consts::ARCH, flavor)
+    ort_release_asset_for_target_with_macos_ver(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        flavor,
+        crate::ort_runtime::detect_macos_version(),
+    )
 }
 
 fn is_ort_runtime_file(file_name: &str) -> bool {
@@ -5001,6 +5021,21 @@ fn extract_ort_from_zip(zip_bytes: &[u8], runtime_dir: &Path) -> Result<Vec<Stri
     Ok(extracted)
 }
 
+fn clean_existing_ort_files(runtime_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(runtime_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if is_ort_runtime_file(name_str) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn extract_ort_from_tgz(tgz_path: &Path, runtime_dir: &Path) -> Result<Vec<String>, String> {
     let file = std::fs::File::open(tgz_path)
         .map_err(|e| format!("Không mở được gói tgz ONNX Runtime: {e}"))?;
@@ -5015,12 +5050,19 @@ fn extract_ort_from_tgz(tgz_path: &Path, runtime_dir: &Path) -> Result<Vec<Strin
         let path = entry
             .path()
             .map_err(|e| format!("Lỗi tên tệp trong tar: {e}"))?;
+        let lower_path = path.to_string_lossy().to_ascii_lowercase();
+        if lower_path.contains(".dsym") || lower_path.contains("testdata") {
+            continue;
+        }
         let base_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
-        if base_name.is_empty() || !is_ort_runtime_file(&base_name) || !entry.header().entry_type().is_file() {
+        if base_name.is_empty()
+            || !is_ort_runtime_file(&base_name)
+            || !entry.header().entry_type().is_file()
+        {
             continue;
         }
         let dest = runtime_dir.join(&base_name);
@@ -5029,6 +5071,18 @@ fn extract_ort_from_tgz(tgz_path: &Path, runtime_dir: &Path) -> Result<Vec<Strin
         std::io::copy(&mut entry, &mut out_file)
             .map_err(|e| format!("Không giải nén được {}: {e}", dest.display()))?;
         extracted.push(base_name);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let link_path = runtime_dir.join("libonnxruntime.dylib");
+        if !link_path.exists() {
+            if let Some(ver_name) = extracted.iter().find(|n| {
+                let l = n.to_ascii_lowercase();
+                l.starts_with("libonnxruntime.") && l.ends_with(".dylib") && l != "libonnxruntime.dylib"
+            }) {
+                let _ = std::os::unix::fs::symlink(ver_name, &link_path);
+            }
+        }
     }
     Ok(extracted)
 }
@@ -5041,12 +5095,26 @@ async fn ensure_ort_runtime_downloaded(
     if flavor == OrtDownloadFlavor::None {
         return Ok(Vec::new());
     }
-    if flavor == OrtDownloadFlavor::Auto
-        && crate::ort_runtime::resolve_onnxruntime_lib(home).is_some()
-    {
-        return Ok(Vec::new());
-    }
     let (ort_ver, asset) = ort_release_asset(flavor)?;
+    if flavor == OrtDownloadFlavor::Auto {
+        if std::env::var("ORT_DYLIB_PATH")
+            .ok()
+            .map(|p| PathBuf::from(p.trim()).is_file())
+            .unwrap_or(false)
+        {
+            return Ok(Vec::new());
+        }
+        if cfg!(target_os = "macos") {
+            let expected = home
+                .join("runtime")
+                .join(format!("libonnxruntime.{ort_ver}.dylib"));
+            if expected.is_file() {
+                return Ok(Vec::new());
+            }
+        } else if crate::ort_runtime::resolve_onnxruntime_lib(home).is_some() {
+            return Ok(Vec::new());
+        }
+    }
     let runtime_dir = home.join("runtime");
     std::fs::create_dir_all(&runtime_dir)
         .map_err(|e| format!("Không tạo được thư mục runtime/: {e}"))?;
@@ -5056,6 +5124,7 @@ async fn ensure_ort_runtime_downloaded(
     eprintln!("[download] ONNX Runtime v{ort_ver} :: {asset}");
     let archive_path = runtime_dir.join(format!("{asset}.download"));
     let _ = download_url_streaming(client, &url, &archive_path, None).await?;
+    clean_existing_ort_files(&runtime_dir);
     let extracted = if asset.ends_with(".zip") {
         let bytes = std::fs::read(&archive_path)
             .map_err(|e| format!("Không đọc được tệp ZIP tạm: {e}"))?;
@@ -5380,35 +5449,167 @@ mod tests {
     #[test]
     fn test_ci_ort_release_asset_and_dylib_discovery() {
         assert_eq!(
-            ort_release_asset_for_target("windows", "x86_64", OrtDownloadFlavor::Auto).unwrap(),
-            (ORT_RELEASE_VERSION, format!("onnxruntime-win-x64-{ORT_RELEASE_VERSION}.zip"))
+            crate::ort_runtime::parse_macos_version_str("11.7.10"),
+            Some((11, 7))
         );
         assert_eq!(
-            ort_release_asset_for_target("windows", "x86_64", OrtDownloadFlavor::Cuda12).unwrap(),
+            crate::ort_runtime::parse_macos_version_str("13.6.7\n"),
+            Some((13, 6))
+        );
+        assert_eq!(
+            crate::ort_runtime::parse_macos_version_str("14.3.1"),
+            Some((14, 3))
+        );
+        assert_eq!(
+            crate::ort_runtime::parse_macos_version_str("14.4"),
+            Some((14, 4))
+        );
+        assert_eq!(
+            crate::ort_runtime::parse_macos_version_str("15.3.2"),
+            Some((15, 3))
+        );
+        assert_eq!(
+            crate::ort_runtime::parse_macos_version_str("26.0"),
+            Some((26, 0))
+        );
+        assert!(!crate::ort_runtime::macos_supports_coreml_14_4(None));
+        assert!(!crate::ort_runtime::macos_supports_coreml_14_4(Some((11, 7))));
+        assert!(!crate::ort_runtime::macos_supports_coreml_14_4(Some((13, 6))));
+        assert!(!crate::ort_runtime::macos_supports_coreml_14_4(Some((14, 3))));
+        assert!(crate::ort_runtime::macos_supports_coreml_14_4(Some((14, 4))));
+        assert!(crate::ort_runtime::macos_supports_coreml_14_4(Some((15, 3))));
+        assert!(crate::ort_runtime::macos_supports_coreml_14_4(Some((26, 0))));
+
+        assert_eq!(
+            ort_release_asset_for_target_with_macos_ver(
+                "windows",
+                "x86_64",
+                OrtDownloadFlavor::Auto,
+                None
+            )
+            .unwrap(),
+            (
+                ORT_RELEASE_VERSION,
+                format!("onnxruntime-win-x64-{ORT_RELEASE_VERSION}.zip")
+            )
+        );
+        assert_eq!(
+            ort_release_asset_for_target_with_macos_ver(
+                "windows",
+                "x86_64",
+                OrtDownloadFlavor::Cuda12,
+                None
+            )
+            .unwrap(),
             (
                 ORT_RELEASE_VERSION,
                 format!("onnxruntime-win-x64-gpu_cuda12-{ORT_RELEASE_VERSION}.zip")
             )
         );
         assert_eq!(
-            ort_release_asset_for_target("linux", "x86_64", OrtDownloadFlavor::Cpu).unwrap(),
-            (ORT_RELEASE_VERSION, format!("onnxruntime-linux-x64-{ORT_RELEASE_VERSION}.tgz"))
-        );
-        assert_eq!(
-            ort_release_asset_for_target("macos", "aarch64", OrtDownloadFlavor::Auto).unwrap(),
-            (ORT_RELEASE_VERSION, format!("onnxruntime-osx-arm64-{ORT_RELEASE_VERSION}.tgz"))
-        );
-        assert_eq!(
-            ort_release_asset_for_target("macos", "x86_64", OrtDownloadFlavor::Auto).unwrap(),
+            ort_release_asset_for_target_with_macos_ver(
+                "linux",
+                "x86_64",
+                OrtDownloadFlavor::Cpu,
+                None
+            )
+            .unwrap(),
             (
-                ORT_MACOS_X86_64_VERSION,
-                format!("onnxruntime-osx-x86_64-{ORT_MACOS_X86_64_VERSION}.tgz")
+                ORT_RELEASE_VERSION,
+                format!("onnxruntime-linux-x64-{ORT_RELEASE_VERSION}.tgz")
             )
         );
-        assert!(ort_release_asset_for_target("macos", "x86_64", OrtDownloadFlavor::Cuda12).is_err());
-        assert!(ort_release_asset_for_target("macos", "aarch64", OrtDownloadFlavor::Cuda13).is_err());
-        assert!(ort_release_asset_for_target("windows", "x86_64", OrtDownloadFlavor::None).is_err());
 
+        // macOS ARM64: < 14.4 or unknown -> 1.19.2 safe compat; >= 14.4 -> 1.31.1
+        for old_ver in [None, Some((13, 6)), Some((14, 3))] {
+            assert_eq!(
+                ort_release_asset_for_target_with_macos_ver(
+                    "macos",
+                    "aarch64",
+                    OrtDownloadFlavor::Auto,
+                    old_ver
+                )
+                .unwrap(),
+                (
+                    ORT_MACOS_COMPAT_VERSION,
+                    format!("onnxruntime-osx-arm64-{ORT_MACOS_COMPAT_VERSION}.tgz")
+                )
+            );
+        }
+        for modern_ver in [Some((14, 4)), Some((15, 2)), Some((26, 0))] {
+            assert_eq!(
+                ort_release_asset_for_target_with_macos_ver(
+                    "macos",
+                    "aarch64",
+                    OrtDownloadFlavor::Auto,
+                    modern_ver
+                )
+                .unwrap(),
+                (
+                    ORT_RELEASE_VERSION,
+                    format!("onnxruntime-osx-arm64-{ORT_RELEASE_VERSION}.tgz")
+                )
+            );
+        }
+
+        // macOS Intel x86_64: < 14.4 or unknown -> 1.19.2 safe compat; >= 14.4 -> 1.23.2
+        for old_ver in [None, Some((12, 7)), Some((14, 3))] {
+            assert_eq!(
+                ort_release_asset_for_target_with_macos_ver(
+                    "macos",
+                    "x86_64",
+                    OrtDownloadFlavor::Auto,
+                    old_ver
+                )
+                .unwrap(),
+                (
+                    ORT_MACOS_COMPAT_VERSION,
+                    format!("onnxruntime-osx-x86_64-{ORT_MACOS_COMPAT_VERSION}.tgz")
+                )
+            );
+        }
+        for modern_ver in [Some((14, 4)), Some((15, 1))] {
+            assert_eq!(
+                ort_release_asset_for_target_with_macos_ver(
+                    "macos",
+                    "x86_64",
+                    OrtDownloadFlavor::Auto,
+                    modern_ver
+                )
+                .unwrap(),
+                (
+                    ORT_MACOS_X86_64_VERSION,
+                    format!("onnxruntime-osx-x86_64-{ORT_MACOS_X86_64_VERSION}.tgz")
+                )
+            );
+        }
+
+        assert!(ort_release_asset_for_target_with_macos_ver(
+            "macos",
+            "x86_64",
+            OrtDownloadFlavor::Cuda12,
+            Some((15, 0))
+        )
+        .is_err());
+        assert!(ort_release_asset_for_target_with_macos_ver(
+            "macos",
+            "aarch64",
+            OrtDownloadFlavor::Cuda13,
+            Some((15, 0))
+        )
+        .is_err());
+        assert!(ort_release_asset_for_target_with_macos_ver(
+            "windows",
+            "x86_64",
+            OrtDownloadFlavor::None,
+            None
+        )
+        .is_err());
+
+        assert!(crate::ort_runtime::is_versioned_unix_ort_lib(
+            "libonnxruntime.1.19.2.dylib",
+            "macos"
+        ));
         assert!(crate::ort_runtime::is_versioned_unix_ort_lib(
             "libonnxruntime.1.23.2.dylib",
             "macos"
@@ -5429,7 +5630,7 @@ mod tests {
         let dummy_name = if cfg!(target_os = "windows") {
             "onnxruntime.dll"
         } else if cfg!(target_os = "macos") {
-            "libonnxruntime.1.23.2.dylib"
+            "libonnxruntime.1.19.2.dylib"
         } else {
             "libonnxruntime.so.1.31.1"
         };
