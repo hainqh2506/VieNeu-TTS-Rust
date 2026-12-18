@@ -1863,6 +1863,7 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let loaded_flag = Arc::new(AtomicBool::new(true));
         let (tx, rx) = mpsc::channel::<MockCmd>(4);
+        let (unload_tx, mut unload_rx) = mpsc::unbounded_channel::<()>();
 
         let loads_w = loads.clone();
         let drops_w = drops.clone();
@@ -1875,7 +1876,9 @@ mod tests {
                 rx,
                 Some(Duration::from_millis(80)),
                 flag_w,
-                || {},
+                move || {
+                    let _ = unload_tx.send(());
+                },
                 move |slot, flag, cmd| match cmd {
                     MockCmd::Work(reply) => {
                         if slot.is_none() {
@@ -1897,7 +1900,10 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 0);
 
         // Idle timeout fires -> automatically drops model
-        tokio::time::sleep(Duration::from_millis(180)).await;
+        tokio::time::timeout(Duration::from_secs(5), unload_rx.recv())
+            .await
+            .expect("idle auto-unload did not fire within 5s")
+            .expect("unload notification channel closed");
         assert!(!loaded_flag.load(Ordering::Acquire));
         assert_eq!(drops.load(Ordering::SeqCst), 1);
 
@@ -1909,7 +1915,10 @@ mod tests {
         assert!(loaded_flag.load(Ordering::Acquire));
 
         // Second idle period drops model again
-        tokio::time::sleep(Duration::from_millis(180)).await;
+        tokio::time::timeout(Duration::from_secs(5), unload_rx.recv())
+            .await
+            .expect("second idle auto-unload did not fire within 5s")
+            .expect("unload notification channel closed");
         assert!(!loaded_flag.load(Ordering::Acquire));
         assert_eq!(drops.load(Ordering::SeqCst), 2);
 
