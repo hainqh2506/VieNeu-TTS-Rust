@@ -16,7 +16,7 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{get, post},
 };
 use base64::Engine as _;
 use futures_util::stream;
@@ -34,9 +34,10 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 use vieneu_tts::{
-    ModelVariant, SynthParams, VOICE_MODEL, VOICE_MODEL_ENHANCED, VOICE_SAMPLE_RATE, VieNeuEngine,
-    VoiceProfile, WinJobObject, max_expected_frames, normalize_to_chunks_v3_with_gaps,
-    phonemize_text_with_emotions, resolve_ffmpeg, syllable_count, write_wav_pcm16_mono,
+    ModelVariant, PresetVoiceInfo, SynthParams, VOICE_MODEL, VOICE_MODEL_ENHANCED,
+    VOICE_SAMPLE_RATE, VieNeuEngine, VoiceProfile, WinJobObject, max_expected_frames,
+    normalize_to_chunks_v3_with_gaps, phonemize_text_with_emotions, resolve_ffmpeg,
+    syllable_count, vietnamese_to_slug, write_wav_pcm16_mono,
 };
 
 #[cfg(windows)]
@@ -67,7 +68,7 @@ struct ServerMeta {
     model_name: String,
     backend_label: String,
     default_voice: String,
-    preset_voices: Vec<String>,
+    preset_infos: Vec<PresetVoiceInfo>,
 }
 
 #[derive(Clone)]
@@ -125,6 +126,14 @@ enum EngineCmd {
         params: SynthParams,
         seed: Option<u64>,
         reply: oneshot::Sender<Result<SpeechOutput, String>>,
+    },
+    OneShotCloneStream {
+        ref_path: PathBuf,
+        text: String,
+        params: SynthParams,
+        seed: Option<u64>,
+        wav_header: bool,
+        chunk_tx: mpsc::Sender<Result<Bytes, String>>,
     },
     G2p {
         text: String,
@@ -200,6 +209,25 @@ fn spawn_engine_worker(mut engine: VieNeuEngine) -> mpsc::Sender<EngineCmd> {
                         let res = handle_oneshot_clone(&mut engine, &ref_path, &text, &params, seed);
                         let _ = std::fs::remove_file(&ref_path);
                         let _ = reply.send(res);
+                    }
+                    EngineCmd::OneShotCloneStream {
+                        ref_path,
+                        text,
+                        params,
+                        seed,
+                        wav_header,
+                        chunk_tx,
+                    } => {
+                        handle_oneshot_clone_stream(
+                            &mut engine,
+                            &ref_path,
+                            &text,
+                            &params,
+                            seed,
+                            wav_header,
+                            &chunk_tx,
+                        );
+                        let _ = std::fs::remove_file(&ref_path);
                     }
                     EngineCmd::G2p {
                         text,
@@ -441,11 +469,53 @@ fn handle_oneshot_clone(
     })
 }
 
+fn handle_oneshot_clone_stream(
+    engine: &mut VieNeuEngine,
+    ref_path: &Path,
+    text: &str,
+    params: &SynthParams,
+    seed: Option<u64>,
+    wav_header: bool,
+    chunk_tx: &mpsc::Sender<Result<Bytes, String>>,
+) {
+    let (spk_emb, ref_codes) = match engine.prepare_reference(
+        ref_path,
+        Some("http-oneshot-stream"),
+        params.denoise,
+        params.use_ref_codes,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = chunk_tx.blocking_send(Err(e));
+            return;
+        }
+    };
+    if wav_header {
+        let hdr = streaming_wav_header(VOICE_SAMPLE_RATE);
+        if chunk_tx.blocking_send(Ok(Bytes::copy_from_slice(&hdr))).is_err() {
+            return;
+        }
+    }
+    let mut rng = make_rng(seed);
+    let res = engine.infer_stream_text(text, &spk_emb, ref_codes.as_deref(), params, &mut rng, |chunk| {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let pcm = samples_to_pcm16_bytes(chunk);
+        chunk_tx
+            .blocking_send(Ok(Bytes::from(pcm)))
+            .map_err(|_| "Client disconnected".to_string())
+    });
+    if let Err(e) = res {
+        let _ = chunk_tx.blocking_send(Err(e));
+    }
+}
+
 // ============================================================================
 // Custom Voice Profile Storage (`<home>/voices/<slug>.json`)
 // ============================================================================
 
-fn voices_dir(home: &Path) -> PathBuf {
+pub fn voices_dir(home: &Path) -> PathBuf {
     home.join("voices")
 }
 
@@ -483,7 +553,7 @@ fn slugify_name(name: &str) -> String {
     }
 }
 
-fn list_custom_voices(home: &Path) -> Vec<Value> {
+pub fn list_custom_voices(home: &Path) -> Vec<Value> {
     let dir = voices_dir(home);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
@@ -516,7 +586,7 @@ fn list_custom_voices(home: &Path) -> Vec<Value> {
     items
 }
 
-fn load_custom_voice_if_exists(home: &Path, voice: &str) -> Option<VoiceProfile> {
+pub fn load_custom_voice_if_exists(home: &Path, voice: &str) -> Option<VoiceProfile> {
     let id = sanitize_voice_id(voice).ok()?;
     let path = voices_dir(home).join(format!("{id}.json"));
     if !path.is_file() {
@@ -672,30 +742,44 @@ async fn handle_health(State(state): State<ApiState>) -> impl IntoResponse {
         "model": state.meta.model_name,
         "backend": state.meta.backend_label,
         "sample_rate": VOICE_SAMPLE_RATE,
-        "preset_voices": state.meta.preset_voices.len(),
+        "preset_voices": state.meta.preset_infos.len(),
         "custom_voices": custom_count,
     }))
 }
 
 async fn handle_models(State(state): State<ApiState>) -> impl IntoResponse {
     let active = state.meta.model_name.as_str();
-    let models = [
-        (VOICE_MODEL_ENHANCED, "blaze-voice-ai"),
-        (VOICE_MODEL, "pnnbao-ump"),
-        ("tts-1", "openai-compat-alias"),
-        ("tts-1-hd", "openai-compat-alias"),
+    let data = vec![
+        json!({
+            "id": VOICE_MODEL,
+            "object": "model",
+            "owned_by": "pnnbao-ump",
+            "default": true,
+            "gated": false,
+            "active": VOICE_MODEL == active,
+        }),
+        json!({
+            "id": VOICE_MODEL_ENHANCED,
+            "object": "model",
+            "owned_by": "blaze-voice-ai",
+            "default": false,
+            "gated": true,
+            "gated_url": format!("https://huggingface.co/{VOICE_MODEL_ENHANCED}"),
+            "active": VOICE_MODEL_ENHANCED == active,
+        }),
+        json!({
+            "id": "tts-1",
+            "object": "model",
+            "owned_by": "openai-compat-alias",
+            "active": false,
+        }),
+        json!({
+            "id": "tts-1-hd",
+            "object": "model",
+            "owned_by": "openai-compat-alias",
+            "active": false,
+        }),
     ];
-    let data: Vec<Value> = models
-        .iter()
-        .map(|(id, owner)| {
-            json!({
-                "id": id,
-                "object": "model",
-                "owned_by": owner,
-                "active": *id == active,
-            })
-        })
-        .collect();
     Json(json!({
         "object": "list",
         "data": data,
@@ -709,10 +793,46 @@ async fn handle_voices(State(state): State<ApiState>) -> impl IntoResponse {
         .collect();
     Json(json!({
         "default_voice": state.meta.default_voice,
-        "presets": state.meta.preset_voices,
+        "preset_count": state.meta.preset_infos.len(),
+        "presets": state.meta.preset_infos,
         "openai_aliases": aliases,
         "custom": list_custom_voices(&state.home),
     }))
+}
+
+async fn handle_voice_get(
+    State(state): State<ApiState>,
+    AxumPath(raw_id): AxumPath<String>,
+) -> Response {
+    let query = raw_id.trim();
+    if let Some(profile) = load_custom_voice_if_exists(&state.home, query) {
+        return Json(json!({
+            "kind": "custom",
+            "id": query,
+            "name": profile.name,
+            "model": profile.model,
+            "created_at": profile.created_at,
+            "embedding_dim": profile.speaker_emb.len(),
+            "code_frames": profile.codes.as_ref().map(|c| c.len()).unwrap_or(0),
+        }))
+        .into_response();
+    }
+    let mapped = map_openai_alias(query);
+    let q_slug = vietnamese_to_slug(mapped);
+    if let Some(info) = state.meta.preset_infos.iter().find(|p| {
+        p.id == q_slug
+            || p.name.eq_ignore_ascii_case(mapped)
+            || p.aliases
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(mapped) || vietnamese_to_slug(a) == q_slug)
+    }) {
+        return Json(json!({
+            "kind": "preset",
+            "voice": info,
+        }))
+        .into_response();
+    }
+    err_json(StatusCode::NOT_FOUND, format!("Không tìm thấy giọng `{query}`."))
 }
 
 #[derive(Deserialize)]
@@ -1101,6 +1221,7 @@ struct OneShotCloneJson {
     input: String,
     audio_base64: String,
     response_format: Option<String>,
+    stream: Option<bool>,
     denoise: Option<bool>,
     use_ref_codes: Option<bool>,
     temperature: Option<f32>,
@@ -1121,7 +1242,7 @@ async fn handle_audio_clone(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let (text, audio_bytes, ext_hint, format, params, seed) =
+    let (text, audio_bytes, ext_hint, format, want_stream, params, seed) =
         if ct.starts_with("multipart/form-data") {
             let mut mp = match <Multipart as axum::extract::FromRequest<ApiState>>::from_request(
                 req, &state,
@@ -1135,6 +1256,7 @@ async fn handle_audio_clone(
             let mut audio_bytes = Vec::new();
             let mut ext_hint = "wav".to_string();
             let mut format = "wav".to_string();
+            let mut stream_flag = false;
             let mut denoise = None;
             let mut use_ref_codes = None;
             let mut seed = None;
@@ -1149,6 +1271,12 @@ async fn handle_audio_clone(
                     "response_format" => {
                         if let Ok(t) = field.text().await {
                             format = t.trim().to_ascii_lowercase();
+                        }
+                    }
+                    "stream" => {
+                        if let Ok(t) = field.text().await {
+                            stream_flag =
+                                matches!(t.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes");
                         }
                     }
                     "denoise" => {
@@ -1181,7 +1309,7 @@ async fn handle_audio_clone(
                 }
             }
             let params = build_params(None, None, None, None, None, denoise, use_ref_codes);
-            (text, audio_bytes, ext_hint, format, params, seed)
+            (text, audio_bytes, ext_hint, format, stream_flag, params, seed)
         } else {
             let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await {
                 Ok(b) => b,
@@ -1219,6 +1347,7 @@ async fn handle_audio_clone(
                     .response_format
                     .unwrap_or_else(|| "wav".to_string())
                     .to_ascii_lowercase(),
+                parsed.stream.unwrap_or(false),
                 params,
                 parsed.seed,
             )
@@ -1231,6 +1360,36 @@ async fn handle_audio_clone(
         Ok(p) => p,
         Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
     };
+
+    if (want_stream || format == "pcm") && (format == "wav" || format == "pcm") {
+        let wav_header = format == "wav";
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, String>>(16);
+        let cmd = EngineCmd::OneShotCloneStream {
+            ref_path,
+            text,
+            params,
+            seed,
+            wav_header,
+            chunk_tx,
+        };
+        if state.tx.send(cmd).await.is_err() {
+            return err_json(StatusCode::SERVICE_UNAVAILABLE, "Engine worker đang dừng.");
+        }
+        let byte_stream = stream::unfold(chunk_rx, |mut rx| async move {
+            let item = rx.recv().await?;
+            let mapped = item.map_err(std::io::Error::other);
+            Some((mapped, rx))
+        });
+        let content_type = if wav_header {
+            "audio/wav"
+        } else {
+            "audio/pcm; rate=48000; encoding=signed-int; bits=16; channels=1"
+        };
+        let mut resp = Response::new(Body::from_stream(byte_stream));
+        resp.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        return resp;
+    }
 
     let (reply_tx, reply_rx) = oneshot::channel();
     if state
@@ -1332,7 +1491,7 @@ fn build_router(state: ApiState) -> Router {
         .route("/v1/models", get(handle_models))
         .route("/v1/voices", get(handle_voices))
         .route("/v1/voices/clone", post(handle_voices_clone))
-        .route("/v1/voices/{id}", delete(handle_voices_delete))
+        .route("/v1/voices/{id}", get(handle_voice_get).delete(handle_voices_delete))
         .route("/v1/audio/speech", post(handle_audio_speech))
         .route("/v1/audio/clone", post(handle_audio_clone))
         .route("/v1/g2p", post(handle_g2p))
@@ -1356,7 +1515,7 @@ pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
             .default_voice_name()
             .unwrap_or("Hải Đăng")
             .to_string(),
-        preset_voices: engine.list_preset_voices(),
+        preset_infos: engine.list_preset_voice_infos(),
     });
     let tx = spawn_engine_worker(engine);
     let state = ApiState {
@@ -1385,7 +1544,7 @@ pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
     );
     println!(
         "  Voices  : {} preset + {} custom | Auth: {}",
-        meta.preset_voices.len(),
+        meta.preset_infos.len(),
         list_custom_voices(&cfg.home).len(),
         if cfg.api_key.is_some() {
             "Bearer API key"
@@ -1393,7 +1552,7 @@ pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
             "none (open)"
         }
     );
-    println!("  Routes  : GET /health, GET /v1/models, GET /v1/voices, POST /v1/audio/speech, POST /v1/voices/clone, DELETE /v1/voices/{{id}}, POST /v1/audio/clone, POST /v1/g2p");
+    println!("  Routes  : GET /health, GET /v1/models, GET /v1/voices, GET|DELETE /v1/voices/{{id}}, POST /v1/voices/clone, POST /v1/audio/speech, POST /v1/audio/clone, POST /v1/g2p");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -1415,10 +1574,21 @@ mod tests {
             home: std::env::temp_dir().join("vieneu-http-unit-test"),
             api_key,
             meta: Arc::new(ServerMeta {
-                model_name: VOICE_MODEL_ENHANCED.to_string(),
+                model_name: VOICE_MODEL.to_string(),
                 backend_label: "ONNX / CPU / FP32".to_string(),
                 default_voice: "Hải Đăng".to_string(),
-                preset_voices: vec!["Hải Đăng".to_string(), "Ngọc Huyền".to_string()],
+                preset_infos: vec![PresetVoiceInfo {
+                    id: "hai_dang".to_string(),
+                    name: "Hải Đăng".to_string(),
+                    description: "Nam · Bắc · Phong cách tự nhiên".to_string(),
+                    gender: "male".to_string(),
+                    region: "Bắc".to_string(),
+                    style: "tu_nhien".to_string(),
+                    featured: Some(5),
+                    aliases: vec!["Minh Quân Pro".to_string()],
+                    code_frames: 68,
+                    is_default: true,
+                }],
             }),
             tx,
         }

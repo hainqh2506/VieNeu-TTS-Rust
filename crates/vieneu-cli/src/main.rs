@@ -1,7 +1,7 @@
 mod server;
 
 use rand::{SeedableRng, rngs::StdRng};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -12,10 +12,11 @@ use vieneu_tts::{
     DownloadOptions, ModelVariant, OrtDownloadFlavor, SeaG2pPipeline, SynthParams,
     VOICE_SAMPLE_RATE, VieNeuEngine, VieNeuTokenizer, VoiceProfile, cpu_threads,
     default_base_checkpoint_dir, default_codec_dir, default_enhanced_checkpoint_dir,
-    download_models_with_options, has_cuda_onnx_provider, max_expected_frames,
-    normalize_to_chunks_v3_with_gaps, phonemize_text_with_emotions, preclean_models_dir,
-    resolve_ffmpeg, resolve_home, resolve_onnxruntime_lib, resolve_preset_voices_json,
-    resolve_sea_g2p_dict, run_worker_stdio, syllable_count, write_wav_pcm16_mono,
+    download_models_with_options, has_cuda_onnx_provider, load_preset_voice_catalog,
+    max_expected_frames, normalize_to_chunks_v3_with_gaps, phonemize_text_with_emotions,
+    preclean_models_dir, resolve_ffmpeg, resolve_home, resolve_onnxruntime_lib,
+    resolve_preset_voices_json, resolve_sea_g2p_dict, run_worker_stdio, syllable_count,
+    vietnamese_to_slug, write_wav_pcm16_mono,
 };
 
 fn print_usage() {
@@ -29,16 +30,16 @@ CÁC LỆNH:
   serve      Khởi chạy HTTP API Server chuẩn OpenAI (/v1/audio/speech, streaming, voice clone)
   download   Tải model từ HuggingFace + sea_g2p.bin + ONNX Runtime v1.31.1 (không cần Python)
   info       Kiểm tra đường dẫn home, ONNX Runtime CUDA GPU và trạng thái model
-  voices     Liệt kê toàn bộ giọng tiếng Việt có sẵn
+  voices     Liệt kê 25 giọng có sẵn (hỗ trợ lọc --region/--gender/--style/--json) & giọng clone đã lưu
   g2p        Chuẩn hoá văn bản, chia đoạn, phiên âm IPA và mã hoá token BPE
   speak      Tổng hợp giọng đọc (batch) ra tệp WAV 48 kHz mono
   stream     Tổng hợp cuốn chiếu độ trễ thấp (MOSS decode_step) ra WAV hoặc --raw-stdout
-  clone      Nhân bản giọng từ tệp mẫu (.wav/.mp3/.m4a), xuất hồ sơ .json và chấm điểm SECS
+  clone      Nhân bản giọng từ tệp mẫu (.wav/.mp3/.m4a), lưu vào voices/<id>.json hoặc file rời, chấm SECS
   worker     Chạy daemon JSON-lines qua stdin/stdout (giữ nóng model trên VRAM)
 
 TUỲ CHỌN CHUNG:
   --home <dir>            Ghi đè thư mục gốc (mặc định tự dò VIENEU_HOME / cạnh exe / cwd)
-  --model <enhanced|base> Chọn checkpoint (mặc định: enhanced)
+  --model <base|enhanced> Chọn checkpoint (mặc định: base [mở]; enhanced cần Accept repo + HF_TOKEN)
   --checkpoint <dir>      Trỏ tới thư mục checkpoint tuỳ chỉnh chứa onnx_update/
   --auto-download         Tự động tải model từ HuggingFace & ORT nếu thư mục models/ còn trống
   --cpu                   Ép chạy CPU (mặc định tự dùng GPU CUDA nếu sẵn sàng)
@@ -46,11 +47,25 @@ TUỲ CHỌN CHUNG:
   --seed <u64>            Hạt giống ngẫu nhiên để tái lập kết quả
 
 VÍ DỤ NHANH:
-  vieneu download --model enhanced --ort auto
+  # 1. Tải model gốc mặc định (công khai, không cần HF_TOKEN):
+  vieneu download --model base --ort auto
+
+  # 2. (Tuỳ chọn) Tải bản Enhanced (phải Accept repo trên HuggingFace trước & cấp HF_TOKEN):
+  vieneu download --model enhanced --hf-token hf_xxx
+
+  # 3. Xem danh sách 25 giọng đọc & giọng clone đã lưu:
+  vieneu voices
+  vieneu voices --region Nam --gender female
+
+  # 4. Đọc văn bản (hỗ trợ tên có dấu "Hải Đăng", slug không dấu "hai_dang", hoặc ID giọng clone):
+  vieneu speak -v hai_dang -t "Xin chào từ VieNeu Rust!" -o out.wav
+
+  # 5. Nhân bản giọng & lưu vào thư viện chung `voices/my_voice.json` (dùng chung CLI + HTTP API):
+  vieneu clone --ref sample.wav --id my_voice --name "Giọng Tôi" -t "Thử giọng nhân bản." -o clone.wav
+  vieneu stream -v my_voice -t "Đoạn phát trực tiếp độ trễ thấp." -o stream.wav
+
+  # 6. Mở HTTP API Server chuẩn OpenAI:
   vieneu serve --host 127.0.0.1 --port 8080
-  vieneu speak -v "Hải Đăng" -t "Xin chào từ VieNeu Rust!" -o out.wav
-  vieneu clone --ref sample.wav --save-voice my.json --name "GiongToi" -t "Thử giọng nhân bản." -o clone.wav
-  vieneu stream --voice-file my.json -t "Đoạn phát trực tiếp độ trễ thấp." -o stream.wav
 "#,
         ver = env!("CARGO_PKG_VERSION")
     );
@@ -68,9 +83,13 @@ struct CommonOpts {
 
 impl Default for CommonOpts {
     fn default() -> Self {
+        let variant = std::env::var("VIENEU_MODEL")
+            .ok()
+            .and_then(|s| ModelVariant::from_label(&s).ok())
+            .unwrap_or_default();
         Self {
             home_override: None,
-            variant: ModelVariant::Enhanced,
+            variant,
             want_cuda: true,
             auto_download: false,
             threads: 0,
@@ -206,7 +225,10 @@ fn ensure_models_if_requested(home: &Path, common: &CommonOpts) -> Result<(), St
     if ckpt_ready && codec_ready && g2p_ready && ort_ready {
         return Ok(());
     }
-    eprintln!("[auto-download] Đang tải model còn thiếu từ HuggingFace vào {} ...", home.display());
+    eprintln!(
+        "[auto-download] Đang tải model còn thiếu từ HuggingFace vào {} ...",
+        home.display()
+    );
     let opts = DownloadOptions {
         include_enhanced: matches!(common.variant, ModelVariant::Enhanced),
         include_base: matches!(common.variant, ModelVariant::Base),
@@ -256,6 +278,7 @@ fn make_rng(seed: Option<u64>) -> StdRng {
 }
 
 fn resolve_voice_inputs(
+    home: &Path,
     engine: &VieNeuEngine,
     voice_name: Option<&str>,
     voice_file: Option<&Path>,
@@ -269,19 +292,42 @@ fn resolve_voice_inputs(
             format!("profile:{}", profile.name),
         ));
     }
-    let preset = engine
-        .resolve_preset_voice(voice_name)
+    if let Some(raw_voice) = voice_name.map(str::trim).filter(|s| !s.is_empty()) {
+        // 1. Direct path to a `.json` VoiceProfile
+        let cand_path = Path::new(raw_voice);
+        if raw_voice.ends_with(".json") && cand_path.is_file() {
+            let profile = VoiceProfile::load_from_file(cand_path)?;
+            return Ok((
+                profile.speaker_emb,
+                profile.codes,
+                true,
+                format!("profile:{}", profile.name),
+            ));
+        }
+        // 2. Saved custom cloned voice inside `<home>/voices/<id>.json`
+        if let Some(profile) = server::load_custom_voice_if_exists(home, raw_voice) {
+            return Ok((
+                profile.speaker_emb,
+                profile.codes,
+                true,
+                format!("custom:{raw_voice} ({})", profile.name),
+            ));
+        }
+    }
+    // 3. Built-in 25 preset voices (supports accented name, slug `hai_dang`, or alias)
+    let canonical = engine
+        .resolve_preset_canonical_name(voice_name)
         .ok_or_else(|| {
             format!(
-                "Không tìm thấy giọng `{}`. Chạy `vieneu voices` để xem danh sách.",
+                "Không tìm thấy giọng `{}`. Chạy `vieneu voices` để xem 25 giọng có sẵn và giọng clone đã lưu.",
                 voice_name.unwrap_or("<mặc định>")
             )
-        })?;
-    let label = voice_name
-        .or_else(|| engine.default_voice_name())
-        .unwrap_or("default")
+        })?
         .to_string();
-    Ok((preset.speaker_emb.clone(), preset.codes.clone(), false, label))
+    let preset = engine
+        .resolve_preset_voice(Some(&canonical))
+        .ok_or_else(|| format!("Không nạp được giọng `{canonical}`."))?;
+    Ok((preset.speaker_emb.clone(), preset.codes.clone(), false, canonical))
 }
 
 fn cmd_info(args: &[String]) -> Result<(), String> {
@@ -304,15 +350,14 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     let codec_dir = default_codec_dir(&home);
     let preclean = preclean_models_dir(&home);
 
-    let voice_count = voices_json
-        .as_ref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
-        .and_then(|v| v.get("presets").and_then(Value::as_object).map(|m| m.len()))
+    let voice_count = load_preset_voice_catalog(&home)
+        .map(|v| v.len())
         .unwrap_or(0);
+    let custom_count = server::list_custom_voices(&home).len();
 
     println!("VieNeu-TTS-Rust v{}", env!("CARGO_PKG_VERSION"));
     println!("Home dir        : {}", home.display());
+    println!("Default model   : {} (đổi bằng --model enhanced hoặc VIENEU_MODEL)", common.variant.model_repo_id());
     println!(
         "ONNX Runtime    : {}",
         ort_lib
@@ -335,22 +380,23 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
             .unwrap_or_else(|| "THIẾU (chạy `vieneu download`)".to_string())
     );
     println!(
-        "Preset voices   : {} ({})",
+        "Voices          : {} preset + {} custom cloned ({})",
         voice_count,
+        custom_count,
         voices_json
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "THIẾU".to_string())
     );
     println!(
-        "Model Enhanced  : {} ({})",
-        enh_dir.join("onnx_update").join("vieneu_prefill.onnx").is_file(),
-        enh_dir.display()
-    );
-    println!(
-        "Model Base      : {} ({})",
+        "Model Base      : {} ({}) [mặc định, mở]",
         base_dir.join("onnx_update").join("vieneu_prefill.onnx").is_file(),
         base_dir.display()
+    );
+    println!(
+        "Model Enhanced  : {} ({}) [gated, cần Accept + HF_TOKEN]",
+        enh_dir.join("onnx_update").join("vieneu_prefill.onnx").is_file(),
+        enh_dir.display()
     );
     println!(
         "Codec MOSS ONNX : {} ({})",
@@ -368,41 +414,106 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
 
 fn cmd_voices(args: &[String]) -> Result<(), String> {
     let mut common = CommonOpts::default();
+    let mut region_filter: Option<String> = None;
+    let mut gender_filter: Option<String> = None;
+    let mut style_filter: Option<String> = None;
+    let mut delete_id: Option<String> = None;
+    let mut as_json = false;
+
     let mut i = 0;
     while i < args.len() {
-        if !try_parse_common(args, &mut i, &mut common)? {
-            return Err(format!("Tham số không hỗ trợ cho `voices`: {}", args[i]));
+        if try_parse_common(args, &mut i, &mut common)? {
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--region" => region_filter = Some(next_val(args, &mut i, "--region")?.to_string()),
+            "--gender" => gender_filter = Some(next_val(args, &mut i, "--gender")?.to_string()),
+            "--style" => style_filter = Some(next_val(args, &mut i, "--style")?.to_string()),
+            "--delete" => delete_id = Some(next_val(args, &mut i, "--delete")?.to_string()),
+            "--json" => as_json = true,
+            other => return Err(format!("Tham số không hỗ trợ cho `voices`: {other}")),
         }
         i += 1;
     }
+
     let home = resolve_home(common.home_override.as_deref());
-    let path = resolve_preset_voices_json(&home)
-        .ok_or_else(|| "Không tìm thấy voices_v3_turbo.json.".to_string())?;
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| format!("Không đọc được {}: {e}", path.display()))?;
-    let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
-        .map_err(|e| format!("JSON voices không hợp lệ: {e}"))?;
-    let default_name = val.get("default_voice").and_then(Value::as_str);
-    let presets = val
-        .get("presets")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "Thiếu trường `presets` trong voices_v3_turbo.json.".to_string())?;
-    let mut names: Vec<&str> = presets.keys().map(String::as_str).collect();
-    names.sort();
-    println!("Danh sách {} giọng đọc có sẵn ({}):", names.len(), path.display());
-    for (idx, name) in names.iter().enumerate() {
-        let marker = if default_name == Some(*name) {
-            "  [mặc định]"
-        } else {
-            ""
+    if let Some(raw_id) = delete_id {
+        let id = server::sanitize_voice_id(&raw_id)?;
+        let path = server::voices_dir(&home).join(format!("{id}.json"));
+        if !path.is_file() {
+            return Err(format!("Không tìm thấy giọng clone `{id}` tại {}.", path.display()));
+        }
+        std::fs::remove_file(&path)
+            .map_err(|e| format!("Không xoá được giọng `{id}`: {e}"))?;
+        println!("Đã xoá hồ sơ giọng nhân bản `{id}` ({}).", path.display());
+        return Ok(());
+    }
+
+    let mut catalog = load_preset_voice_catalog(&home)?;
+    if let Some(ref rf) = region_filter {
+        let want = vietnamese_to_slug(rf);
+        catalog.retain(|v| vietnamese_to_slug(&v.region) == want);
+    }
+    if let Some(ref gf) = gender_filter {
+        let g = vietnamese_to_slug(gf);
+        let norm = match g.as_str() {
+            "nam" | "male" | "m" => "male",
+            "nu" | "female" | "f" => "female",
+            other => other,
         };
-        let has_codes = presets
-            .get(*name)
-            .and_then(|v| v.get("codes"))
-            .and_then(Value::as_array)
-            .map(|a| a.len())
-            .unwrap_or(0);
-        println!("  {:>2}. {:<24} (codes: {} frames){}", idx + 1, name, has_codes, marker);
+        catalog.retain(|v| v.gender.eq_ignore_ascii_case(norm));
+    }
+    if let Some(ref sf) = style_filter {
+        let want = vietnamese_to_slug(sf);
+        catalog.retain(|v| vietnamese_to_slug(&v.style) == want);
+    }
+
+    let custom = server::list_custom_voices(&home);
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "presets": catalog,
+                "custom": custom,
+            }))
+            .unwrap_or_default()
+        );
+        return Ok(());
+    }
+
+    println!("=== {} GIỌNG TIẾNG VIỆT DỰNG SẴN (Bắc · Trung · Nam) ===", catalog.len());
+    for (idx, v) in catalog.iter().enumerate() {
+        let star = if v.featured.is_some() { "★ " } else { "  " };
+        let def_tag = if v.is_default { " [mặc định]" } else { "" };
+        let alias_str = if v.aliases.is_empty() {
+            String::new()
+        } else {
+            format!(" | aliases: {}", v.aliases.join(", "))
+        };
+        println!(
+            "  {:>2}. {}{:<16} (slug: {:<15}) | {}{}{}",
+            idx + 1,
+            star,
+            v.name,
+            v.id,
+            v.description,
+            def_tag,
+            alias_str
+        );
+    }
+
+    println!("\n=== {} GIỌNG NHÂN BẢN ĐÃ LƯU ({}) ===", custom.len(), server::voices_dir(&home).display());
+    if custom.is_empty() {
+        println!("  (Chưa có giọng nhân bản nào. Tạo bằng: vieneu clone --ref sample.wav --id my_voice --name \"Giọng Tôi\")");
+    } else {
+        for (idx, item) in custom.iter().enumerate() {
+            let id = item.get("id").and_then(Value::as_str).unwrap_or("?");
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("?");
+            let frames = item.get("code_frames").and_then(Value::as_u64).unwrap_or(0);
+            let model = item.get("model").and_then(Value::as_str).unwrap_or("");
+            println!("  {:>2}. {:<18} | tên: {:<18} | {} frames | {}", idx + 1, id, name, frames, model);
+        }
     }
     Ok(())
 }
@@ -500,7 +611,7 @@ fn cmd_speak(args: &[String]) -> Result<(), String> {
     let load_ms = t_load.elapsed().as_millis();
 
     let (spk_emb, ref_codes, is_cloning, voice_label) =
-        resolve_voice_inputs(&engine, voice_opt.as_deref(), voice_file_opt.as_deref())?;
+        resolve_voice_inputs(&home, &engine, voice_opt.as_deref(), voice_file_opt.as_deref())?;
 
     let mut rng = make_rng(common.seed);
     let t_synth = Instant::now();
@@ -588,7 +699,7 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
     let load_ms = t_load.elapsed().as_millis();
 
     let (spk_emb, ref_codes, _is_cloning, voice_label) =
-        resolve_voice_inputs(&engine, voice_opt.as_deref(), voice_file_opt.as_deref())?;
+        resolve_voice_inputs(&home, &engine, voice_opt.as_deref(), voice_file_opt.as_deref())?;
 
     let mut rng = make_rng(common.seed);
     let t_synth = Instant::now();
@@ -645,7 +756,7 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
         0.0
     };
     let summary = format!(
-        "Stream xong | {:.2}s audio ({} chunks) | load={} ms | first_audio={} ms | total={} ms | RTF={:.3} | {} | voice={}",
+        "Stream xong | {:.2}s audio ({} chunks) | load={} ms | first_audio={} ms | total={} ms | RTF={:.3} | {} | {} | voice={}",
         dur_s,
         chunks_emitted,
         load_ms,
@@ -653,6 +764,7 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
         synth_ms,
         rtf,
         engine.backend_label,
+        engine.model_name(),
         voice_label
     );
     if raw_stdout {
@@ -672,6 +784,7 @@ fn cmd_clone(args: &[String]) -> Result<(), String> {
     let mut file_opt: Option<PathBuf> = None;
     let mut out_opt: Option<PathBuf> = None;
     let mut save_voice_opt: Option<PathBuf> = None;
+    let mut save_id_opt: Option<String> = None;
     let mut name_opt: Option<String> = None;
 
     let mut i = 0;
@@ -690,6 +803,9 @@ fn cmd_clone(args: &[String]) -> Result<(), String> {
             "--save-voice" => {
                 save_voice_opt = Some(PathBuf::from(next_val(args, &mut i, "--save-voice")?))
             }
+            "--id" | "--save-id" => {
+                save_id_opt = Some(next_val(args, &mut i, "--id")?.to_string())
+            }
             "--name" => name_opt = Some(next_val(args, &mut i, "--name")?.to_string()),
             other => return Err(format!("Tham số không hỗ trợ cho `clone`: {other}")),
         }
@@ -699,12 +815,17 @@ fn cmd_clone(args: &[String]) -> Result<(), String> {
     let ref_path = ref_opt
         .ok_or_else(|| "Thiếu tệp giọng mẫu `--ref <sample.wav|mp3|m4a>`.".to_string())?;
     let has_text = text_opt.is_some() || file_opt.is_some();
-    if !has_text && save_voice_opt.is_none() {
+    if !has_text && save_voice_opt.is_none() && save_id_opt.is_none() {
         return Err(
-            "Cần truyền `-t \"...\"` (để tổng hợp) và/hoặc `--save-voice profile.json` (để lưu hồ sơ giọng)."
+            "Cần truyền `-t \"...\"` (để tổng hợp), `--id <voice_id>` (lưu vào thư viện voices/) và/hoặc `--save-voice profile.json`."
                 .to_string(),
         );
     }
+
+    let validated_id = match save_id_opt {
+        Some(raw) => Some(server::sanitize_voice_id(&raw)?),
+        None => None,
+    };
 
     let home = resolve_home(common.home_override.as_deref());
     ensure_models_if_requested(&home, &common)?;
@@ -715,11 +836,13 @@ fn cmd_clone(args: &[String]) -> Result<(), String> {
     let load_ms = t_load.elapsed().as_millis();
 
     let profile_name = name_opt.unwrap_or_else(|| {
-        ref_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("cloned")
-            .to_string()
+        validated_id.clone().unwrap_or_else(|| {
+            ref_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("cloned")
+                .to_string()
+        })
     });
 
     let t_enroll = Instant::now();
@@ -734,6 +857,18 @@ fn cmd_clone(args: &[String]) -> Result<(), String> {
         .last_raw_reference_emb()
         .map(|s| s.to_vec())
         .unwrap_or_else(|| profile.speaker_emb.clone());
+
+    if let Some(ref vid) = validated_id {
+        let lib_path = server::voices_dir(&home).join(format!("{vid}.json"));
+        profile.save_to_file(&lib_path)?;
+        println!(
+            "Đã lưu vào thư viện giọng `{vid}` -> {} (emb={}d, codes={} frames, enroll={} ms) — dùng ngay qua `-v {vid}` hoặc HTTP API!",
+            lib_path.display(),
+            profile.speaker_emb.len(),
+            profile.codes.as_ref().map(|c| c.len()).unwrap_or(0),
+            enroll_ms
+        );
+    }
 
     if let Some(ref save_path) = save_voice_opt {
         profile.save_to_file(save_path)?;
@@ -861,7 +996,7 @@ fn cmd_worker(args: &[String]) -> Result<i32, String> {
 
 fn cmd_download(args: &[String]) -> Result<(), String> {
     let mut home_override: Option<PathBuf> = None;
-    let mut target = "enhanced".to_string();
+    let mut target = "base".to_string();
     let mut opts = DownloadOptions::default();
 
     let mut i = 0;
@@ -895,13 +1030,13 @@ fn cmd_download(args: &[String]) -> Result<(), String> {
         opts.include_base = false;
     } else {
         match target.as_str() {
+            "base" | "original" | "default" => {
+                opts.include_base = true;
+                opts.include_enhanced = false;
+            }
             "enhanced" => {
                 opts.include_enhanced = true;
                 opts.include_base = false;
-            }
-            "base" => {
-                opts.include_enhanced = false;
-                opts.include_base = true;
             }
             "all" | "both" => {
                 opts.include_enhanced = true;
@@ -909,7 +1044,7 @@ fn cmd_download(args: &[String]) -> Result<(), String> {
             }
             _ => {
                 return Err(
-                    "Giá trị `--model` cho `download` phải là `enhanced`, `base` hoặc `all`."
+                    "Giá trị `--model` cho `download` phải là `base` [mặc định], `enhanced` [cần Accept + HF_TOKEN] hoặc `all`."
                         .to_string(),
                 );
             }

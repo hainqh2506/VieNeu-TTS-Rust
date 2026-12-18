@@ -11,15 +11,16 @@ pub mod ort_runtime;
 pub use engine::{
     AdaptiveDenoiseAction, CODEC_REVISION, CODEC_REPO, CODEC_SAMPLES_PER_FRAME, DownloadOptions,
     ENCODER_PAD_CODE, GapKind, ModelVariant, NativeVieNeuEngine, ORT_RELEASE_VERSION,
-    OrtDownloadFlavor, PresetVoice, SeaG2pPipeline, SynthParams, VOICE_ENHANCED_REVISION,
-    VOICE_MODEL, VOICE_MODEL_ENHANCED, VOICE_REVISION, VOICE_SAMPLE_RATE, VieNeuEngine,
-    VieNeuTokenizer, VoiceProfile, apply_punc_norm, cosine_similarity, decide_adaptive_denoise,
-    default_base_checkpoint_dir, default_codec_dir, default_enhanced_checkpoint_dir,
-    download_models, download_models_with_options, has_standalone_voice_assets,
+    OrtDownloadFlavor, PresetVoice, PresetVoiceInfo, SeaG2pPipeline, SynthParams,
+    VOICE_ENHANCED_REVISION, VOICE_MODEL, VOICE_MODEL_ENHANCED, VOICE_REVISION, VOICE_SAMPLE_RATE,
+    VieNeuEngine, VieNeuTokenizer, VoiceProfile, apply_punc_norm, cosine_similarity,
+    decide_adaptive_denoise, default_base_checkpoint_dir, default_codec_dir,
+    default_enhanced_checkpoint_dir, download_models, download_models_with_options,
+    has_standalone_voice_assets, load_preset_voice_catalog, load_preset_voice_infos_from_file,
     max_expected_frames, normalize_to_chunks_v3_with_gaps, pack_sentences_into_chunks,
     pad_to_codec_frame, phonemize_text_with_emotions, read_wav_any_mono_f32, resample_sinc_mono,
     resolve_preset_voices_json, resolve_sea_g2p_dict, run_worker_stdio, split_into_sentences,
-    strip_encoder_pad_frame, syllable_count, write_wav_pcm16_mono,
+    strip_encoder_pad_frame, syllable_count, vietnamese_to_slug, write_wav_pcm16_mono,
 };
 
 pub use ort_runtime::{

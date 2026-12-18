@@ -87,32 +87,32 @@ const CHUNK_TAIL_SLACK: usize = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelVariant {
-    /// `blaze-voice-ai/vienue-v3-turbo-enhanced` (recommended default)
-    Enhanced,
-    /// `pnnbao-ump/VieNeu-TTS-v3-Turbo` (original base checkpoint)
+    /// `pnnbao-ump/VieNeu-TTS-v3-Turbo` (open default — no HF token required)
     Base,
+    /// `blaze-voice-ai/vienue-v3-turbo-enhanced` (gated repo — requires HF Accept + HF_TOKEN)
+    Enhanced,
     /// Custom local directory containing `onnx_update/`
     Custom(PathBuf),
 }
 
 impl Default for ModelVariant {
     fn default() -> Self {
-        Self::Enhanced
+        Self::Base
     }
 }
 
 impl ModelVariant {
     pub fn from_label(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "base" | "b" | "original" | "default" | "v3-turbo" => Ok(Self::Base),
             "enhanced" | "e" | "v3-enhanced" => Ok(Self::Enhanced),
-            "base" | "b" | "original" | "v3-turbo" => Ok(Self::Base),
             other => {
                 let p = PathBuf::from(other);
                 if p.join("onnx_update").is_dir() {
                     Ok(Self::Custom(p))
                 } else {
                     Err(format!(
-                        "Model không hợp lệ `{raw}` (hỗ trợ: `enhanced`, `base`, hoặc đường dẫn chứa `onnx_update/`)."
+                        "Model không hợp lệ `{raw}` (hỗ trợ: `base` [mặc định], `enhanced` [cần Accept + HF_TOKEN], hoặc đường dẫn chứa `onnx_update/`)."
                     ))
                 }
             }
@@ -121,26 +121,166 @@ impl ModelVariant {
 
     pub fn model_repo_id(&self) -> String {
         match self {
-            Self::Enhanced => VOICE_MODEL_ENHANCED.to_string(),
             Self::Base => VOICE_MODEL.to_string(),
+            Self::Enhanced => VOICE_MODEL_ENHANCED.to_string(),
             Self::Custom(p) => p.to_string_lossy().to_string(),
         }
     }
 
     pub fn resolve_checkpoint_dir(&self, home: &Path) -> PathBuf {
         match self {
-            Self::Enhanced => {
-                let enh = default_enhanced_checkpoint_dir(home);
-                if enh.join("onnx_update").is_dir() {
-                    enh
-                } else {
-                    default_base_checkpoint_dir(home)
-                }
-            }
             Self::Base => default_base_checkpoint_dir(home),
+            Self::Enhanced => default_enhanced_checkpoint_dir(home),
             Self::Custom(p) => p.clone(),
         }
     }
+}
+
+/// Converts a Vietnamese voice name (with diacritics & `đ`/`Đ`) into a lowercase ASCII slug
+/// joined by `_` (e.g. `"Hải Đăng"` -> `"hai_dang"`, `"Thiền Tâm Đức"` -> `"thien_tam_duc"`).
+pub fn vietnamese_to_slug(input: &str) -> String {
+    let mut out = String::new();
+    let mut last_sep = true;
+    for ch in input.trim().chars() {
+        let mapped = match ch {
+            'đ' | 'Đ' => 'd',
+            other => other,
+        };
+        if mapped.is_ascii_alphanumeric() {
+            out.push(mapped.to_ascii_lowercase());
+            last_sep = false;
+        } else if mapped.is_alphabetic() {
+            for decomp in mapped.nfd() {
+                if decomp.is_ascii_alphanumeric() {
+                    out.push(decomp.to_ascii_lowercase());
+                    last_sep = false;
+                }
+            }
+        } else if !last_sep {
+            out.push('_');
+            last_sep = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+/// Rich metadata for a built-in preset voice entry from `voices_v3_turbo.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetVoiceInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub gender: String,
+    pub region: String,
+    pub style: String,
+    pub featured: Option<u32>,
+    pub aliases: Vec<String>,
+    pub code_frames: usize,
+    pub is_default: bool,
+}
+
+fn register_voice_aliases(aliases: &mut HashMap<String, String>, key: &str, canonical: &str) {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let lower = trimmed.to_lowercase();
+    let slug = vietnamese_to_slug(trimmed);
+    let dash = slug.replace('_', "-");
+    let spaced = slug.replace('_', " ");
+    for variant in [trimmed.to_string(), lower, slug, dash, spaced] {
+        if !variant.is_empty() {
+            aliases
+                .entry(variant)
+                .or_insert_with(|| canonical.to_string());
+        }
+    }
+}
+
+/// Loads sorted metadata for all preset voices directly from `voices_v3_turbo.json`
+/// without initializing ONNX sessions (takes < 2 ms).
+pub fn load_preset_voice_infos_from_file(path: &Path) -> Result<Vec<PresetVoiceInfo>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Không đọc được {}: {e}", path.display()))?;
+    let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("Tệp voices JSON lỗi: {e}"))?;
+    let default_name = val.get("default_voice").and_then(Value::as_str);
+    let Some(obj) = val.get("presets").and_then(Value::as_object) else {
+        return Err("Thiếu trường `presets` trong voices_v3_turbo.json.".to_string());
+    };
+    let mut infos = Vec::with_capacity(obj.len());
+    for (name, v) in obj {
+        if v.get("speaker_emb").and_then(Value::as_array).is_none() {
+            continue;
+        }
+        let description = v
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let gender = v
+            .get("gender")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let region = v
+            .get("region")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let style = v
+            .get("style")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let featured = v
+            .get("featured")
+            .and_then(Value::as_u64)
+            .and_then(|n| if n > 0 { Some(n as u32) } else { None });
+        let aliases: Vec<String> = v
+            .get("aliases")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty() && *s != name.as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let code_frames = v
+            .get("codes")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        infos.push(PresetVoiceInfo {
+            id: vietnamese_to_slug(name),
+            name: name.clone(),
+            description,
+            gender,
+            region,
+            style,
+            featured,
+            aliases,
+            code_frames,
+            is_default: default_name == Some(name.as_str()),
+        });
+    }
+    infos.sort_by(|a, b| {
+        let ra = a.featured.unwrap_or(u32::MAX);
+        let rb = b.featured.unwrap_or(u32::MAX);
+        ra.cmp(&rb).then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(infos)
+}
+
+pub fn load_preset_voice_catalog(home: &Path) -> Result<Vec<PresetVoiceInfo>, String> {
+    let path = resolve_preset_voices_json(home)
+        .ok_or_else(|| "Không tìm thấy tệp voices_v3_turbo.json.".to_string())?;
+    load_preset_voice_infos_from_file(&path)
 }
 
 fn candidate_sea_g2p_dicts(home: &Path) -> Vec<PathBuf> {
@@ -2377,6 +2517,7 @@ pub struct VieNeuEngine {
     tokenizer: VieNeuTokenizer,
     g2p: SeaG2pPipeline,
     presets: HashMap<String, PresetVoice>,
+    preset_infos: HashMap<String, PresetVoiceInfo>,
     aliases: HashMap<String, String>,
     default_voice: Option<String>,
     sess_pre: Session,
@@ -2414,15 +2555,22 @@ impl VieNeuEngine {
     ) -> Result<Self, String> {
         let onnx_dir = checkpoint_dir.join("onnx_update");
         if !onnx_dir.is_dir() {
+            let lower = checkpoint_dir.to_string_lossy().to_ascii_lowercase();
+            if lower.contains("enhanced") {
+                return Err(format!(
+                    "Chưa tải model Enhanced tại {}. Model này là Gated Repo trên HuggingFace — vui lòng: (1) Đăng nhập & bấm Accept tại https://huggingface.co/{VOICE_MODEL_ENHANCED} , (2) Tạo Read Token tại https://huggingface.co/settings/tokens , (3) Chạy: vieneu download --model enhanced --hf-token hf_xxx (hoặc bỏ --model enhanced để dùng model gốc mặc định).",
+                    checkpoint_dir.display()
+                ));
+            }
             return Err(format!(
-                "Thiếu thư mục onnx_update tại {}",
+                "Thiếu thư mục onnx_update tại {} (hãy chạy `vieneu download` để tải model từ HuggingFace).",
                 onnx_dir.display()
             ));
         }
         let dict_path = resolve_sea_g2p_dict(root)
-            .ok_or_else(|| "Thiếu tệp từ điển sea_g2p.bin trong models/.".to_string())?;
+            .ok_or_else(|| "Thiếu tệp từ điển sea_g2p.bin trong models/ (chạy `vieneu download`).".to_string())?;
         let voices_path = resolve_preset_voices_json(root)
-            .ok_or_else(|| "Thiếu tệp voices_v3_turbo.json trong models/.".to_string())?;
+            .ok_or_else(|| "Thiếu tệp voices_v3_turbo.json trong models/ hoặc assets/.".to_string())?;
 
         let cfg = VieNeuConfig::from_file(&onnx_dir.join("config.json"))?;
         let heads = load_vieneu_heads_npz(&onnx_dir.join("vieneu_v3_heads.npz"))?;
@@ -2430,14 +2578,22 @@ impl VieNeuEngine {
         let g2p = SeaG2pPipeline::open(&dict_path)?;
 
         let mut presets = HashMap::new();
+        let mut preset_infos = HashMap::new();
         let mut aliases = HashMap::new();
         let mut default_voice = None;
-        Self::load_voices_file(&voices_path, &mut presets, &mut aliases, &mut default_voice)?;
+        Self::load_voices_file(
+            &voices_path,
+            &mut presets,
+            &mut preset_infos,
+            &mut aliases,
+            &mut default_voice,
+        )?;
         let repo_voices = checkpoint_dir.join("voices_v3_turbo.json");
         if repo_voices.is_file() {
             let _ = Self::load_voices_file(
                 &repo_voices,
                 &mut presets,
+                &mut preset_infos,
                 &mut aliases,
                 &mut default_voice,
             );
@@ -2516,6 +2672,7 @@ impl VieNeuEngine {
             tokenizer,
             g2p,
             presets,
+            preset_infos,
             aliases,
             default_voice,
             sess_pre,
@@ -2536,6 +2693,7 @@ impl VieNeuEngine {
     fn load_voices_file(
         path: &Path,
         presets: &mut HashMap<String, PresetVoice>,
+        preset_infos: &mut HashMap<String, PresetVoiceInfo>,
         aliases: &mut HashMap<String, String>,
         default_voice: &mut Option<String>,
     ) -> Result<(), String> {
@@ -2543,6 +2701,7 @@ impl VieNeuEngine {
             .map_err(|e| format!("Không đọc được {}: {e}", path.display()))?;
         let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
             .map_err(|e| format!("Tệp voices JSON lỗi: {e}"))?;
+        let file_default = val.get("default_voice").and_then(Value::as_str);
         if let Some(obj) = val.get("presets").and_then(Value::as_object) {
             for (name, v) in obj {
                 let Some(emb_arr) = v.get("speaker_emb").and_then(Value::as_array) else {
@@ -2561,6 +2720,7 @@ impl VieNeuEngine {
                         .collect();
                     strip_encoder_pad_frame(raw_codes)
                 });
+                let code_frames = codes.as_ref().map(|c| c.len()).unwrap_or(0);
                 presets.insert(
                     name.clone(),
                     PresetVoice {
@@ -2568,45 +2728,106 @@ impl VieNeuEngine {
                         codes,
                     },
                 );
+                let mut voice_aliases = Vec::new();
+                register_voice_aliases(aliases, name, name);
                 if let Some(al) = v.get("aliases").and_then(Value::as_array) {
                     for a in al.iter().filter_map(Value::as_str) {
                         if !a.is_empty() && a != name {
-                            aliases.insert(a.to_string(), name.clone());
+                            voice_aliases.push(a.to_string());
+                            register_voice_aliases(aliases, a, name);
                         }
                     }
                 }
+                preset_infos.insert(
+                    name.clone(),
+                    PresetVoiceInfo {
+                        id: vietnamese_to_slug(name),
+                        name: name.clone(),
+                        description: v
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        gender: v
+                            .get("gender")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        region: v
+                            .get("region")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        style: v
+                            .get("style")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        featured: v
+                            .get("featured")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| if n > 0 { Some(n as u32) } else { None }),
+                        aliases: voice_aliases,
+                        code_frames,
+                        is_default: file_default == Some(name.as_str()),
+                    },
+                );
             }
         }
-        if let Some(def) = val.get("default_voice").and_then(Value::as_str) {
+        if let Some(def) = file_default {
             if presets.contains_key(def) {
                 *default_voice = Some(def.to_string());
+                for (k, info) in preset_infos.iter_mut() {
+                    info.is_default = k == def;
+                }
             }
         }
         Ok(())
     }
 
-    pub fn resolve_preset_voice(&self, name: Option<&str>) -> Option<&PresetVoice> {
-        let query = name.or(self.default_voice.as_deref())?;
-        if let Some(v) = self.presets.get(query) {
-            return Some(v);
+    pub fn resolve_preset_canonical_name(&self, name: Option<&str>) -> Option<&str> {
+        let query = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(self.default_voice.as_deref())?;
+        if let Some((k, _)) = self.presets.get_key_value(query) {
+            return Some(k.as_str());
         }
-        let canonical = self.aliases.get(query)?;
+        if let Some(canonical) = self.aliases.get(query) {
+            return Some(canonical.as_str());
+        }
+        let lower = query.to_lowercase();
+        if let Some(canonical) = self.aliases.get(&lower) {
+            return Some(canonical.as_str());
+        }
+        let slug = vietnamese_to_slug(query);
+        self.aliases.get(&slug).map(String::as_str)
+    }
+
+    pub fn resolve_preset_voice(&self, name: Option<&str>) -> Option<&PresetVoice> {
+        let canonical = self.resolve_preset_canonical_name(name)?;
         self.presets.get(canonical)
     }
 
     pub fn has_preset_voice(&self, name: &str) -> bool {
-        self.presets.contains_key(name)
-            || self
-                .aliases
-                .get(name)
-                .map(|c| self.presets.contains_key(c))
-                .unwrap_or(false)
+        self.resolve_preset_canonical_name(Some(name)).is_some()
     }
 
     pub fn list_preset_voices(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.presets.keys().cloned().collect();
-        names.sort();
-        names
+        self.list_preset_voice_infos()
+            .into_iter()
+            .map(|i| i.name)
+            .collect()
+    }
+
+    pub fn list_preset_voice_infos(&self) -> Vec<PresetVoiceInfo> {
+        let mut infos: Vec<PresetVoiceInfo> = self.preset_infos.values().cloned().collect();
+        infos.sort_by(|a, b| {
+            let ra = a.featured.unwrap_or(u32::MAX);
+            let rb = b.featured.unwrap_or(u32::MAX);
+            ra.cmp(&rb).then_with(|| a.name.cmp(&b.name))
+        });
+        infos
     }
 
     pub fn default_voice_name(&self) -> Option<&str> {
@@ -4425,8 +4646,8 @@ impl Default for DownloadOptions {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         Self {
-            include_enhanced: true,
-            include_base: false,
+            include_enhanced: false,
+            include_base: true,
             custom_hf_repo: None,
             custom_hf_rev: None,
             hf_endpoint,
@@ -4475,7 +4696,15 @@ async fn download_url_streaming(
         .await
         .map_err(|e| format!("Lỗi kết nối tải {url}: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("HTTP {} khi tải {url}", resp.status()));
+        let code = resp.status();
+        if (code == reqwest::StatusCode::UNAUTHORIZED || code == reqwest::StatusCode::FORBIDDEN)
+            && url.contains(VOICE_MODEL_ENHANCED)
+        {
+            return Err(format!(
+                "HTTP {code} khi tải {url}. Model Enhanced là Gated Repo trên HuggingFace — hãy đảm bảo bạn đã: (1) Đăng nhập & bấm Accept tại https://huggingface.co/{VOICE_MODEL_ENHANCED} , (2) Tạo Access Token quyền Read tại https://huggingface.co/settings/tokens , (3) Truyền `--hf-token hf_xxx` hoặc đặt biến môi trường `HF_TOKEN=hf_xxx`."
+            ));
+        }
+        return Err(format!("HTTP {code} khi tải {url}"));
     }
     let total = resp.content_length();
     let tmp = dest.with_extension("dl.tmp");
@@ -4730,6 +4959,33 @@ pub async fn download_models_with_options(
     std::fs::create_dir_all(&models_root)
         .map_err(|e| format!("Không tạo được thư mục models: {e}"))?;
 
+    // Guardrail: `enhanced` is a Gated Repo on HuggingFace; require HF_TOKEN if missing locally.
+    if opts.include_enhanced {
+        let enh_dir = default_enhanced_checkpoint_dir(home);
+        let needs_download = ENHANCED_MODEL_FILES.iter().any(|rel| {
+            !enh_dir
+                .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+                .is_file()
+        });
+        if needs_download
+            && opts
+                .hf_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            return Err(format!(
+                "Model `enhanced` ({VOICE_MODEL_ENHANCED}) là repo giới hạn quyền truy cập (Gated Repo) trên HuggingFace.\n\
+                 Vui lòng thực hiện 3 bước sau:\n\
+                 1. Đăng nhập HuggingFace và bấm Accept/Agree tại: https://huggingface.co/{VOICE_MODEL_ENHANCED}\n\
+                 2. Tạo Access Token (quyền Read) tại: https://huggingface.co/settings/tokens\n\
+                 3. Tải lại bằng: vieneu download --model enhanced --hf-token hf_xxx (hoặc đặt biến môi trường HF_TOKEN=hf_xxx).\n\
+                 Hoặc dùng model gốc miễn phí (không cần token): vieneu download --model base"
+            ));
+        }
+    }
+
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(900))
         .user_agent("VieNeu-TTS-Rust/0.1")
@@ -4881,6 +5137,52 @@ mod tests {
 
     fn workspace_home() -> PathBuf {
         resolve_home(None)
+    }
+
+    #[test]
+    fn test_ci_default_is_base_and_gated_enhanced_requires_token() {
+        assert_eq!(ModelVariant::default(), ModelVariant::Base);
+        let def = DownloadOptions::default();
+        assert!(def.include_base);
+        assert!(!def.include_enhanced);
+
+        let empty_home = std::env::temp_dir().join(format!("vieneu-gated-test-{}", uuid::Uuid::new_v4()));
+        let opts = DownloadOptions {
+            include_enhanced: true,
+            include_base: false,
+            hf_token: None,
+            ort_flavor: OrtDownloadFlavor::None,
+            ..DownloadOptions::default()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(download_models_with_options(&empty_home, &opts))
+            .expect_err("downloading gated enhanced without HF_TOKEN must fail with clear message");
+        let _ = std::fs::remove_dir_all(&empty_home);
+        assert!(err.contains("Accept") && err.contains("HF_TOKEN"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_ci_25_preset_voices_metadata_and_unique_slugs() {
+        assert_eq!(vietnamese_to_slug("Hải Đăng"), "hai_dang");
+        assert_eq!(vietnamese_to_slug("Thiền Tâm Đức"), "thien_tam_duc");
+        assert_eq!(vietnamese_to_slug("Đức Trí"), "duc_tri");
+        assert_eq!(vietnamese_to_slug("Mỹ Duyên"), "my_duyen");
+
+        let home = workspace_home();
+        let catalog = load_preset_voice_catalog(&home).expect("load bundled 25 voices");
+        assert_eq!(catalog.len(), 25, "expected 25 built-in voices");
+        let mut slugs = std::collections::HashSet::new();
+        for info in &catalog {
+            assert!(slugs.insert(info.id.clone()), "duplicate voice slug: {}", info.id);
+            assert!(!info.region.is_empty(), "missing region on {}", info.name);
+            assert!(!info.gender.is_empty(), "missing gender on {}", info.name);
+        }
+        assert!(catalog[0].featured == Some(1));
+        assert!(catalog.iter().any(|v| v.name == "Hải Đăng" && v.is_default));
     }
 
     #[test]
