@@ -3,7 +3,7 @@
 [![CI](https://github.com/vuisme/VieNeu-TTS-Rust/actions/workflows/ci.yml/badge.svg)](https://github.com/vuisme/VieNeu-TTS-Rust/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/vuisme/VieNeu-TTS-Rust?color=f97316&label=Release)](https://github.com/vuisme/VieNeu-TTS-Rust/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-22d3ee.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS%20(ARM64%20%26%20Intel)-10b981.svg)](https://github.com/vuisme/VieNeu-TTS-Rust/releases/latest)
+[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20(x86__64%20%26%20ARM64)%20%7C%20macOS%20(ARM64%20%26%20Intel)%20%7C%20Docker-10b981.svg)](https://github.com/vuisme/VieNeu-TTS-Rust/releases/latest)
 
 ![VieNeu-TTS-Rust — Động cơ Giọng đọc AI Tiếng Việt 48 kHz & Nhân bản Giọng Thuần Rust](./docs/images/hero-4k.png)
 
@@ -89,8 +89,9 @@ Mọi gói phát hành trên [GitHub Releases](https://github.com/vuisme/VieNeu-
 | :--- | :---: | :--- | :---: |
 | **macOS Apple Silicon (M1–M4)** | `arm64` | `vieneu-macos-arm64.tar.gz` | `v1.19.2` (macOS 11+; `download` tự nâng lên `v1.31.1` trên macOS 14.4+) |
 | **macOS Intel** | `x86_64` | `vieneu-macos-x86_64.tar.gz` | `v1.19.2` (macOS 11+; `download` tự nâng lên `v1.23.2` trên macOS 14.4+) |
-| **Linux (Ubuntu/Debian/Arch/WSL2)** | `x86_64` | `vieneu-linux-x86_64.tar.gz` | `v1.31.1` (CPU, nâng cấp CUDA qua `--ort cuda12\|cuda13`) |
-| **Windows 10 / 11** | `x86_64` | `vieneu-windows-x86_64.zip` | `v1.31.1` (CPU, nâng cấp CUDA qua `--ort cuda12\|cuda13`) |
+| **Linux (Ubuntu 18.04–26.04 / Debian / RHEL)** | `x86_64` | `vieneu-linux-x86_64.tar.gz` | `v1.31.1` (`GLIBC 2.27+`; `download` tự hạ `v1.19.2` nếu `glibc < 2.28`, hỗ trợ `--ort cuda`) |
+| **Linux ARM64 (Oracle Ampere / Graviton / Hetzner CAX)** | `arm64` | `vieneu-linux-arm64.tar.gz` | `v1.31.1` (`GLIBC 2.28+`; `download` tự hạ `v1.19.2` nếu `glibc < 2.28`) |
+| **Windows 10 / 11** | `x86_64` | `vieneu-windows-x86_64.zip` | `v1.31.1` (CPU, nâng cấp CUDA qua `--ort cuda\|cuda12\|cuda13`) |
 
 ### 🍎 macOS (Apple Silicon M1–M4 & Intel `x86_64`)
 
@@ -123,33 +124,98 @@ xattr -dr com.apple.quarantine . 2>/dev/null || true
 > - File `.wav` chạy **100% thuần Rust** không cần cài thêm gì. Nếu muốn nhân bản giọng từ `.mp3`/`.m4a` hoặc trả `mp3`/`opus` qua HTTP API, cài thêm FFmpeg: `brew install ffmpeg`.
 > - **Tương thích mọi đời macOS (11 Big Sur → 15 Sequoia+):** Cả 2 gói `arm64` và `x86_64` đóng sẵn ONNX Runtime `v1.19.2` (`minos 11.0`, tránh lỗi thiếu symbol `CoreML` như `MLComputePlan` trên macOS 11–14.3). Khi chạy `./vieneu download`, chương trình tự động nhận diện phiên bản macOS thực tế: giữ `v1.19.2` nếu macOS `< 14.4`, và tự nâng lên `v1.31.1` (Apple Silicon) hoặc `v1.23.2` (Intel) trên macOS `>= 14.4`.
 
-### 🐧 Linux (`x86_64` — Ubuntu / Debian / Arch / RHEL / WSL2)
+### 🐧 Linux & Ubuntu VPS (`x86_64` & `arm64` — Ubuntu 18.04–26.04 / Debian 10–13 / Rocky / Alma / WSL2)
 
 ```bash
-# 1. Tải bản dựng sẵn cho Linux x86_64 & giải nén
+# 1A. Máy chủ / VPS chip x86_64 (Intel / AMD — phổ biến nhất):
 curl -fLO https://github.com/vuisme/VieNeu-TTS-Rust/releases/latest/download/vieneu-linux-x86_64.tar.gz
 tar -xzf vieneu-linux-x86_64.tar.gz && cd vieneu-linux-x86_64 && chmod +x ./vieneu
 
-# 2A. Tải model gốc miễn phí (dùng sẵn ONNX Runtime CPU đi kèm)
+# 1B. HOẶC VPS chip ARM64 / aarch64 (Oracle Cloud Ampere A1, AWS Graviton, Hetzner CAX):
+curl -fLO https://github.com/vuisme/VieNeu-TTS-Rust/releases/latest/download/vieneu-linux-arm64.tar.gz
+tar -xzf vieneu-linux-arm64.tar.gz && cd vieneu-linux-arm64 && chmod +x ./vieneu
+
+# 2A. Tải model gốc miễn phí (tự kiểm tra glibc: dùng v1.31.1 trên Ubuntu 20.04+ hoặc tự tải v1.19.2 trên glibc < 2.28)
 ./vieneu download
 
-# 2B. HOẶC nếu máy có GPU NVIDIA: tải thêm ONNX Runtime CUDA 12 / CUDA 13 & kiểm tra GPU
-./vieneu download --ort cuda12   # hoặc: ./vieneu download --ort cuda13
+# 2B. HOẶC nếu VPS có GPU NVIDIA (x86_64): tự nhận diện CUDA 12 / CUDA 13 (hoặc chỉ định rõ cuda12/cuda13)
+./vieneu download --ort cuda     # tự dò CUDA 12 hay CUDA 13 trên hệ thống
+# ./vieneu download --ort cuda12 # hoặc: --ort cuda13
 ./vieneu info
 
-# 3. Tổng hợp giọng đọc 48 kHz (nghe thử bằng `aplay hello.wav` hoặc `ffplay -nodisp -autoexit hello.wav`)
-./vieneu speak -v hai_dang -t "Xin chào, đây là giọng tiếng Việt thuần Rust trên Linux!" -o hello.wav
+# 3. Tổng hợp giọng đọc 48 kHz (chạy thuần headless không cần X11/ALSA/PulseAudio/OpenSSL)
+./vieneu speak -v hai_dang -t "Xin chào, đây là giọng tiếng Việt thuần Rust trên Ubuntu VPS!" -o hello.wav
 
 # 4. (Tuỳ chọn) Nhân bản giọng từ tệp mẫu 3.5–5 giây
 ./vieneu clone --ref sample_4s.wav --id giong_toi -t "Thử nhân bản giọng nói trên Linux." -o cloned.wav
 
-# 5. Mở máy chủ HTTP API chuẩn OpenAI (sẵn sàng cho server / production)
+# 5. Mở máy chủ HTTP API chuẩn OpenAI (hỗ trợ sẵn SIGTERM cho systemd / Docker)
 ./vieneu serve --host 0.0.0.0 --port 8080
 ```
 
-> **Mẹo trên Linux:**
-> - Nếu muốn hỗ trợ thêm đầu vào `.mp3`/`.m4a` khi clone giọng hoặc xuất `mp3`/`opus` qua API: `sudo apt-get update && sudo apt-get install -y ffmpeg` (Ubuntu/Debian).
-> - Khi dùng `--ort cuda12` hoặc `--ort cuda13`, đảm bảo driver NVIDIA & thư viện CUDA/cuDNN tương ứng đã cài trên hệ thống (nếu thiếu CUDA, `vieneu` sẽ tự fallback mượt sang CPU).
+> **Mẹo triển khai trên Ubuntu VPS:**
+> - **Tương thích mọi đời Ubuntu / Debian (`GLIBC 2.27+`):** Binary `vieneu` được biên dịch ở ngưỡng `GLIBC 2.27` (`x86_64`) / `2.28` (`arm64`), chạy thẳng không cần cài thêm gói hệ thống trên **Ubuntu 20.04 / 22.04 / 24.04 / 26.04, Debian 11/12/13, Rocky/Alma/RHEL 8–10** (với Ubuntu 18.04 `glibc 2.27`, chạy `./vieneu download` sẽ tự động đổi sang `ONNX Runtime v1.19.2` tương thích).
+> - **Hỗ trợ MP3 / Opus / FLAC / AAC:** Chỉ cần cài `sudo apt-get update && sudo apt-get install -y ffmpeg` — `vieneu` tự động nhận diện `/usr/bin/ffmpeg` của Ubuntu/Debian.
+> - **GPU NVIDIA trên Ubuntu VPS:** `vieneu` tự nạp trước thư viện CUDA/cuDNN từ `/usr/local/cuda/lib64`, `runtime/cuda` hoặc biến `VIENEU_CUDA_LIB_DIR` (nếu thiếu CUDA/cuDNN, tự động fallback mượt sang CPU).
+> - **Tài nguyên VPS khuyến nghị:**
+>   - Ổ cứng: `~710 MB` (model `base` + codec MOSS + `sea_g2p.bin` + runtime; nên trống **≥ 1.5 GB**).
+>   - RAM thực đo trên Linux: **`~1.0–1.4 GB`** lúc đang tổng hợp, tự động hạ về **`~42 MB`** sau **20 giây** nhàn rỗi nhờ `malloc_trim(0)` (`--idle-timeout 20`). VPS **≥ 2 GB RAM** chạy mượt ngay; với **VPS 1 GB RAM**, nên bật thêm **2 GB Swap** (`sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile`).
+> - **Chạy nền bền vững bằng `systemd`:** `vieneu serve` bắt chuẩn cả `SIGINT` lẫn `SIGTERM`, phù hợp cấu hình service `/etc/systemd/system/vieneu.service`:
+>   ```ini
+>   [Unit]
+>   Description=VieNeu-TTS-Rust OpenAI HTTP API
+>   After=network.target
+>
+>   [Service]
+>   WorkingDirectory=/opt/vieneu-linux-x86_64
+>   ExecStart=/opt/vieneu-linux-x86_64/vieneu serve --host 0.0.0.0 --port 8080 --idle-timeout 20
+>   Restart=on-failure
+>   RestartSec=3
+>
+>   [Install]
+>   WantedBy=multi-user.target
+>   ```
+
+### 🐳 Triển khai nhanh bằng Docker & Docker Compose (CPU & NVIDIA GPU)
+
+Kho mã nguồn đi kèm sẵn [`Dockerfile`](Dockerfile) (multi-stage hỗ trợ cả `linux/amd64` và `linux/arm64`, tích hợp sẵn `ffmpeg` cho MP3/Opus/FLAC/AAC + `HEALTHCHECK` không đánh thức model khi đang giải phóng RAM) và [`docker-compose.yml`](docker-compose.yml):
+
+```bash
+git clone https://github.com/vuisme/VieNeu-TTS-Rust.git
+cd VieNeu-TTS-Rust
+
+# 1A. Chạy trên mọi VPS / máy chủ CPU (mặc định tự tải model `base` vào ./models ở lần đầu):
+docker compose up -d --build
+
+# 1B. HOẶC chạy trên VPS có GPU NVIDIA (CUDA 12 + cuDNN 9, yêu cầu nvidia-container-toolkit):
+docker compose --profile gpu up -d --build vieneu-gpu
+
+# 2. Theo dõi tiến độ tải model & khởi động:
+docker compose logs -f
+
+# 3. Kiểm tra trạng thái & thử sinh file MP3 trực tiếp qua API:
+curl http://127.0.0.1:8080/health
+curl -X POST http://127.0.0.1:8080/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"voice":"hai_dang","input":"Xin chào từ VieNeu Rust chạy trên Docker Compose!","response_format":"mp3"}' \
+  --output hello.mp3
+
+# 4. Dừng dịch vụ êm ái (bắt SIGTERM trực tiếp tại PID 1 trong < 2 giây):
+docker compose down
+```
+
+**Biến môi trường hỗ trợ trong `docker-compose.yml` (có thể đặt trong tệp `.env` cùng thư mục):**
+
+| Biến môi trường | Mặc định | Ý nghĩa |
+| :--- | :---: | :--- |
+| `VIENEU_PORT` | `8080` | Cổng HTTP ánh xạ ra máy chủ (`<VIENEU_PORT>:8080`) |
+| `VIENEU_MODEL` | `base` | Checkpoint sử dụng (`base` mở không cần token; `enhanced` cần `HF_TOKEN`) |
+| `VIENEU_IDLE_TIMEOUT` | `20` | Số giây nhàn rỗi trước khi tự giải phóng model khỏi RAM/VRAM (`0` để giữ nóng liên tục) |
+| `VIENEU_API_KEY` | *(trống)* | Khoá bảo mật `Authorization: Bearer <key>` cho mọi API trừ `/health` |
+| `HF_TOKEN` | *(trống)* | HuggingFace Read Token (chỉ cần khi đặt `VIENEU_MODEL=enhanced`) |
+| `HF_ENDPOINT` | `https://huggingface.co` | Tuỳ chọn mirror HuggingFace (ví dụ `https://hf-mirror.com`) |
+
+> Dữ liệu model (`./models:/app/models`) và thư viện giọng nhân bản (`./voices:/app/voices`) được gắn volume bền vững trên máy chủ — khi `docker compose restart` hay cập nhật image sẽ không cần tải lại model.
 
 ### 🪟 Windows (`x86_64` — PowerShell)
 
@@ -283,7 +349,7 @@ Tệp giọng mẫu (.wav / .mp3 / .m4a / .ogg / .flac)
 | :--- | :--- | :--- |
 | **Độ dài đoạn mẫu (`--ref`)** | **3.5 – 5.0 giây** | Dưới 2.5s dễ thiếu ngữ điệu; trên 6–8s bị cắt ở ngưỡng 8s và tốn cửa sổ ngữ cảnh. |
 | **Chất lượng thu âm** | 1 người nói, ít vang phòng, nói tự nhiên | Nếu tệp mẫu đã thu bằng micro sạch trong phòng kín, có thể thử thêm `--no-denoise` để giữ nguyên 100% âm sắc gốc. |
-| **Định dạng đầu vào** | `.wav` (16/24/32-bit PCM hoặc Float32) | Hỗ trợ thêm `.mp3`, `.m4a`, `.ogg`, `.flac`, `.mp4` khi có `runtime/ffmpeg.exe` (hoặc `ffmpeg` trên `PATH`). |
+| **Định dạng đầu vào** | `.wav` (16/24/32-bit PCM hoặc Float32) | Hỗ trợ thêm `.mp3`, `.m4a`, `.ogg`, `.flac`, `.mp4` khi có `ffmpeg` trên `PATH` (hoặc `runtime/ffmpeg.exe` trên Windows). |
 | **Đọc chỉ số `SECS`** | `≥ 0.80`: rất giống · `0.70–0.79`: giống tốt · `< 0.65`: nên đổi đoạn mẫu sạch hơn | `vieneu clone` và header `X-SECS` của `/v1/audio/clone` tự động tính và hiển thị điểm này. |
 | **Tuỳ chỉnh lấy mẫu** | Mặc định: `--temp 0.8 --top-k 25 --top-p 0.95` | Giảm `--temp 0.65` để giọng ổn định, ít biến thiên; thêm `--no-ref-codes` nếu chỉ muốn giữ âm sắc `speaker_emb` mà không bám nhịp đọc của đoạn mẫu. |
 
@@ -443,7 +509,7 @@ with client.audio.speech.with_streaming_response.create(
 
 ```bash
 ./vieneu info                                         # Kiểm tra GPU CUDA, ORT & trạng thái model
-./vieneu download [--model base|enhanced|all] [--ort auto|cpu|cuda12|cuda13] [--hf-token hf_xxx]
+./vieneu download [--model base|enhanced|all] [--ort auto|cpu|cuda|cuda12|cuda13] [--hf-token hf_xxx]
 ./vieneu voices [--region Bắc|Trung|Nam] [--gender nam|nu] [--style tu_nhien|tin_tuc|doc_truyen] [--json] [--delete <id>]
 ./vieneu g2p "Giá SP500 là 4.200,5 điểm. [cười]"      # Kiểm tra chuẩn hoá + IPA + BPE tokens
 ./vieneu speak  -v hai_dang -t "Xin chào!" -o out.wav # Tổng hợp batch (48 kHz mono WAV)
@@ -457,7 +523,7 @@ with client.audio.speech.with_streaming_response.create(
 VieNeu-TTS-Rust/
 ├── .github/workflows/
 │   ├── ci.yml                     # CI đa nền tảng (Windows / Linux / macOS ARM64 & Intel)
-│   └── release.yml                # Tự đóng gói 4 bản phát hành (Win / Linux / macOS ARM64 & Intel) khi gắn tag v*
+│   └── release.yml                # Tự đóng gói 5 bản phát hành (Win / Linux x86_64 & ARM64 / macOS ARM64 & Intel) khi gắn tag v*
 ├── assets/
 │   └── voices_v3_turbo.json       # 25 giọng đọc tiếng Việt 3 miền dựng sẵn (Apache-2.0)
 ├── crates/
@@ -468,6 +534,8 @@ VieNeu-TTS-Rust/
 │   └── images/                    # Ảnh bìa Hero 4K & bảng so sánh hiệu năng 4K
 ├── examples/
 │   └── compare/                   # 4 mẫu WAV 48 kHz đối chiếu trực tiếp Rust ONNX vs Python PyTorch
+├── Dockerfile                     # Multi-stage Docker image (amd64 & arm64, hỗ trợ CPU & NVIDIA CUDA 12/13)
+├── docker-compose.yml             # Khởi chạy nhanh 1 lệnh cho CPU & GPU NVIDIA (--profile gpu)
 ├── Cargo.toml
 ├── LICENSE                        # Apache License 2.0
 └── README.md

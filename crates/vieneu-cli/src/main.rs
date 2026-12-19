@@ -383,6 +383,13 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
             vieneu_tts::macos_supports_coreml_14_4(Some((maj, min)))
         );
     }
+    #[cfg(target_os = "linux")]
+    if let Some((maj, min)) = vieneu_tts::detect_linux_glibc_version() {
+        println!(
+            "Linux glibc     : {maj}.{min} (ORT 1.31.1 ABI: {})",
+            vieneu_tts::linux_supports_ort_1_31(Some((maj, min)))
+        );
+    }
     println!("Home dir        : {}", home.display());
     println!("Default model   : {} (đổi bằng --model enhanced hoặc VIENEU_MODEL)", common.variant.model_repo_id());
     println!(

@@ -1,0 +1,16 @@
+target/
+models/
+voices/
+runtime/
+examples/
+docs/
+.git/
+.github/
+*.wav
+*.mp3
+*.m4a
+*.ogg
+*.flac
+*.zip
+*.tar.gz
+*.tgz

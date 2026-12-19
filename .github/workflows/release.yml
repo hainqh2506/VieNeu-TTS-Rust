@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.1.3)"
         required: false
-        default: "v0.1.2"
+        default: "v0.1.3"
 
 permissions:
   contents: write
@@ -31,24 +31,39 @@ jobs:
             ext: zip
             ort_version: "1.31.1"
             ort_asset: onnxruntime-win-x64-1.31.1.zip
+            run_tests: true
           - os: ubuntu-latest
             artifact: vieneu-linux-x86_64
             bin: vieneu
             ext: tar.gz
+            rust_target: x86_64-unknown-linux-gnu
+            zig_target: x86_64-unknown-linux-gnu.2.27
             ort_version: "1.31.1"
             ort_asset: onnxruntime-linux-x64-1.31.1.tgz
+            run_tests: true
+          - os: ubuntu-latest
+            artifact: vieneu-linux-arm64
+            bin: vieneu
+            ext: tar.gz
+            rust_target: aarch64-unknown-linux-gnu
+            zig_target: aarch64-unknown-linux-gnu.2.28
+            ort_version: "1.31.1"
+            ort_asset: onnxruntime-linux-aarch64-1.31.1.tgz
+            run_tests: false
           - os: macos-latest
             artifact: vieneu-macos-arm64
             bin: vieneu
             ext: tar.gz
             ort_version: "1.19.2"
             ort_asset: onnxruntime-osx-arm64-1.19.2.tgz
+            run_tests: true
           - os: macos-15-intel
             artifact: vieneu-macos-x86_64
             bin: vieneu
             ext: tar.gz
             ort_version: "1.19.2"
             ort_asset: onnxruntime-osx-x86_64-1.19.2.tgz
+            run_tests: true
 
     steps:
       - name: Checkout repository
@@ -60,10 +75,28 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Setup cargo-zigbuild for Linux low-glibc baseline
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add "${{ matrix.rust_target }}"
+          pip3 install --user --break-system-packages cargo-zigbuild ziglang
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          cargo zigbuild --version
+
       - name: Run unit tests
+        if: matrix.run_tests
         run: cargo test --workspace
 
-      - name: Build release binary
+      - name: Build release binary (Linux low-glibc via cargo-zigbuild)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: cargo zigbuild --release --target "${{ matrix.zig_target }}" --bin vieneu
+
+      - name: Build release binary (Windows & macOS)
+        if: runner.os != 'Linux'
         run: cargo build --release --bin vieneu
 
       - name: Stage Windows bundle (with ONNX Runtime CPU)
@@ -84,17 +117,31 @@ jobs:
           New-Item -ItemType Directory -Path "release-assets" -Force | Out-Null
           Compress-Archive -Path "$stage/*" -DestinationPath "release-assets/${{ matrix.artifact }}.zip" -Force
 
-      - name: Stage Unix bundle (with ONNX Runtime CPU)
+      - name: Stage Unix bundle (with ONNX Runtime CPU & Linux GLIBC gate)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           STAGE="dist/${{ matrix.artifact }}"
           mkdir -p "$STAGE/runtime" "$STAGE/assets" release-assets
-          cp "target/release/${{ matrix.bin }}" "$STAGE/${{ matrix.bin }}"
+          if [ -n "${{ matrix.rust_target }}" ]; then
+            BIN_SRC="target/${{ matrix.rust_target }}/release/${{ matrix.bin }}"
+          else
+            BIN_SRC="target/release/${{ matrix.bin }}"
+          fi
+          cp "$BIN_SRC" "$STAGE/${{ matrix.bin }}"
           chmod +x "$STAGE/${{ matrix.bin }}"
           cp "assets/voices_v3_turbo.json" "$STAGE/assets/voices_v3_turbo.json"
           cp README.md LICENSE "$STAGE/"
+
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            echo "=== ELF Version References (${{ matrix.artifact }}) ==="
+            readelf -V "$STAGE/${{ matrix.bin }}" | grep -E "File:|Name: GLIBC_" || true
+            if readelf -V "$STAGE/${{ matrix.bin }}" | grep -E 'Name: GLIBC_2\.(29|[3-9][0-9])'; then
+              echo "::error::Linux binary leaked a GLIBC > 2.28 symbol!"
+              exit 1
+            fi
+          fi
 
           ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${{ matrix.ort_version }}/${{ matrix.ort_asset }}"
           curl -fSL "$ORT_URL" -o ort.tgz

@@ -11,8 +11,9 @@ use ort::{
 use rustfft::{FftPlanner, num_complex::Complex};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+use std::ffi::c_void;
 use std::{
-    ffi::c_void,
     io::{self, Read as _},
     path::{Path, PathBuf},
     process::Child,
@@ -72,6 +73,7 @@ fn ort_lib_filenames() -> &'static [&'static str] {
         &[
             "libonnxruntime.so",
             "libonnxruntime.so.1.31.1",
+            "libonnxruntime.so.1.19.2",
             "libonnxruntime.so.1",
         ]
     }
@@ -225,7 +227,172 @@ fn candidate_cuda_dirs(home: &Path) -> Vec<PathBuf> {
     if local_rt.is_dir() {
         dirs.push(local_rt);
     }
+    #[cfg(target_os = "linux")]
+    {
+        for sys_dir in [
+            "/usr/local/cuda/lib64",
+            "/usr/local/cuda/targets/x86_64-linux/lib",
+            "/usr/local/cuda-13/lib64",
+            "/usr/local/cuda-12/lib64",
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+        ] {
+            let p = PathBuf::from(sys_dir);
+            if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
     dirs
+}
+
+fn dir_has_cuda_major(dir: &Path, major: u32) -> bool {
+    if dir.join(format!("cudart64_{major}.dll")).is_file()
+        || dir.join(format!("libcudart.so.{major}")).is_file()
+    {
+        return true;
+    }
+    let prefix = format!("libcudart.so.{major}.");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with(&prefix) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Detects the installed NVIDIA CUDA Toolkit major version (`12` or `13`) from `VIENEU_CUDA_MAJOR`,
+/// local `runtime/cuda`, `CUDA_PATH`, `LD_LIBRARY_PATH` (Unix), or `PATH` (Windows).
+pub fn detect_installed_cuda_major(home: &Path) -> Option<u32> {
+    if let Ok(env_val) = std::env::var("VIENEU_CUDA_MAJOR") {
+        let trimmed = env_val.trim();
+        if let Ok(v) = trimmed.parse::<u32>() {
+            if matches!(v, 12 | 13) {
+                return Some(v);
+            }
+        }
+    }
+    let mut dirs = candidate_cuda_dirs(home);
+    if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
+        let base = PathBuf::from(cuda_path.trim());
+        let sub = if cfg!(windows) {
+            base.join("bin")
+        } else {
+            base.join("lib64")
+        };
+        if sub.is_dir() && !dirs.contains(&sub) {
+            dirs.push(sub);
+        }
+    }
+    #[cfg(unix)]
+    if let Some(ld_var) = std::env::var_os("LD_LIBRARY_PATH") {
+        for dir in std::env::split_paths(&ld_var) {
+            if dir.is_dir() && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.is_dir() && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    for dir in dirs {
+        if dir_has_cuda_major(&dir, 13) {
+            return Some(13);
+        }
+        if dir_has_cuda_major(&dir, 12) {
+            return Some(12);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn preload_linux_cuda_libs(home: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        fn dlopen(filename: *const std::ffi::c_char, flags: std::ffi::c_int) -> *mut c_void;
+    }
+    const RTLD_LAZY: std::ffi::c_int = 0x00001;
+    const RTLD_GLOBAL: std::ffi::c_int = 0x00100;
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(env_dir) = std::env::var("VIENEU_CUDA_LIB_DIR") {
+        let p = PathBuf::from(env_dir.trim());
+        if p.is_dir() {
+            dirs.push(p);
+        }
+    }
+    for cand in [
+        home.join("runtime").join("cuda"),
+        home.join("runtime"),
+        PathBuf::from("/usr/local/cuda/lib64"),
+    ] {
+        if cand.is_dir() && !dirs.contains(&cand) {
+            dirs.push(cand);
+        }
+    }
+
+    let prefixes = [
+        "libcudart.so.",
+        "libcublasLt.so.",
+        "libcublas.so.",
+        "libcufft.so.",
+        "libcurand.so.",
+        "libnvrtc.so.",
+        "libcudnn.so.",
+        "libcudnn_",
+    ];
+
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.contains(".so")
+                && prefixes.iter().any(|pref| name.starts_with(pref))
+            {
+                files.push((name.to_string(), p));
+            }
+        }
+        if files.is_empty() {
+            continue;
+        }
+        for pref in prefixes {
+            let mut matched: Vec<&(String, PathBuf)> = files
+                .iter()
+                .filter(|(n, _)| n.starts_with(pref))
+                .collect();
+            matched.sort_by_key(|(n, _)| (n.len(), n.as_str()));
+            for (_, path) in matched {
+                if let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) {
+                    // SAFETY: `c_path` is a valid NUL-terminated path to an existing shared library.
+                    unsafe {
+                        let _ = dlopen(c_path.as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn build_cuda_augmented_path(home: &Path) -> Option<std::ffi::OsString> {
@@ -263,6 +430,10 @@ fn ensure_cuda_dll_search_path(home: &Path) {
             unsafe {
                 std::env::set_var("PATH", joined);
             }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            preload_linux_cuda_libs(home);
         }
         #[cfg(windows)]
         {
@@ -303,8 +474,18 @@ pub fn get_ort_env(home: &Path) -> Result<&'static Environment, String> {
                 home.display()
             )
         })?;
-        let builder = ort::init_from(&dll)
-            .map_err(|e| format!("Không nạp được {primary_lib} ({}): {e}", dll.display()))?;
+        let builder = ort::init_from(&dll).map_err(|e| {
+            #[cfg(target_os = "linux")]
+            if let Some((maj, min)) = detect_linux_glibc_version() {
+                if !linux_supports_ort_1_31(Some((maj, min))) {
+                    return format!(
+                        "Không nạp được {primary_lib} ({}): {e}. Hệ thống đang dùng glibc {maj}.{min} (< 2.28); hãy chạy `vieneu download --ort auto` để tự động tải ONNX Runtime v1.19.2 tương thích.",
+                        dll.display()
+                    );
+                }
+            }
+            format!("Không nạp được {primary_lib} ({}): {e}", dll.display())
+        })?;
         builder
             .with_name("vieneu-rs-onnx")
             .build()
@@ -602,6 +783,21 @@ pub fn detect_music_prob_16k_sync(home: &Path, audio_16k: &[f32]) -> Option<f32>
 // 4. Standalone FFmpeg Lookup & Win32 JobObject
 // ============================================================================
 
+fn is_usable_ffmpeg_binary(meta: &std::fs::Metadata) -> bool {
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.len() > 0 && (meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.len() >= 64 * 1024
+    }
+}
+
 pub fn resolve_ffmpeg(home: &Path) -> Option<PathBuf> {
     if let Ok(cfg) = std::env::var("VIENEU_FFMPEG_PATH") {
         let p = PathBuf::from(cfg.trim());
@@ -612,14 +808,16 @@ pub fn resolve_ffmpeg(home: &Path) -> Option<PathBuf> {
     let runtime_bin = home
         .join("runtime")
         .join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
-    if runtime_bin.is_file() {
-        return Some(runtime_bin);
+    if let Ok(meta) = std::fs::metadata(&runtime_bin) {
+        if is_usable_ffmpeg_binary(&meta) {
+            return Some(runtime_bin);
+        }
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let cand = dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
         if let Ok(meta) = std::fs::metadata(&cand) {
-            if meta.is_file() && meta.len() > 1_000_000 {
+            if is_usable_ffmpeg_binary(&meta) {
                 return Some(cand);
             }
         }
@@ -769,6 +967,83 @@ pub fn detect_macos_version() -> Option<(u32, u32)> {
         })
     }
     #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Parses a Linux glibc version string such as `"2.35"`, `"2.39"`, `"2.27"`, or
+/// `"ldd (Ubuntu GLIBC 2.35-0ubuntu3.19) 2.35"` into `(major, minor)`.
+pub fn parse_glibc_version_str(raw: &str) -> Option<(u32, u32)> {
+    let first_line = raw.lines().next()?.trim();
+    if first_line.is_empty() {
+        return None;
+    }
+    for token in first_line.split_whitespace().rev() {
+        let cleaned = token
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+        let core = cleaned.split('-').next().unwrap_or("");
+        let mut parts = core.split('.');
+        let Some(maj_str) = parts.next() else {
+            continue;
+        };
+        let Some(min_str) = parts.next() else {
+            continue;
+        };
+        if let (Ok(maj), Ok(min)) = (maj_str.parse::<u32>(), min_str.parse::<u32>()) {
+            if maj >= 2 {
+                return Some((maj, min));
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when the Linux GNU libc version is `2.28` or newer, which is required by
+/// official ONNX Runtime `v1.31.1` Linux shared libraries (`manylinux_2_28`).
+pub fn linux_supports_ort_1_31(ver: Option<(u32, u32)>) -> bool {
+    matches!(ver, Some((maj, min)) if maj > 2 || (maj == 2 && min >= 28))
+}
+
+/// Detects the running Linux GNU libc `(major, minor)` version via `gnu_get_libc_version()`
+/// (with `ldd --version` fallback). Respects `VIENEU_GLIBC_VERSION` override when set.
+pub fn detect_linux_glibc_version() -> Option<(u32, u32)> {
+    if let Ok(env_ver) = std::env::var("VIENEU_GLIBC_VERSION") {
+        let trimmed = env_ver.trim();
+        if !trimmed.is_empty() {
+            return parse_glibc_version_str(trimmed);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        static GLIBC_VER: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+        *GLIBC_VER.get_or_init(|| {
+            unsafe extern "C" {
+                fn gnu_get_libc_version() -> *const std::ffi::c_char;
+            }
+            // SAFETY: `gnu_get_libc_version` returns a static NUL-terminated ASCII string in glibc >= 2.2.5.
+            let ptr = unsafe { gnu_get_libc_version() };
+            if !ptr.is_null() {
+                if let Ok(s) = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str() {
+                    if let Some(v) = parse_glibc_version_str(s) {
+                        return Some(v);
+                    }
+                }
+            }
+            if let Ok(out) = std::process::Command::new("ldd").arg("--version").output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(v) = parse_glibc_version_str(&text) {
+                    return Some(v);
+                }
+                let err_text = String::from_utf8_lossy(&out.stderr);
+                if let Some(v) = parse_glibc_version_str(&err_text) {
+                    return Some(v);
+                }
+            }
+            None
+        })
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     {
         None
     }

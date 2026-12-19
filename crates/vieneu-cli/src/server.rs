@@ -749,9 +749,15 @@ fn transcode_wav_if_needed(
         )),
         "mp3" | "opus" | "flac" | "aac" => {
             let ffmpeg = resolve_ffmpeg(home).ok_or_else(|| {
-                format!(
-                    "Định dạng `{format}` cần `ffmpeg` (không tìm thấy `runtime/ffmpeg.exe` hoặc `ffmpeg` trên PATH). Hãy dùng `wav` hoặc `pcm`."
-                )
+                if cfg!(windows) {
+                    format!(
+                        "Định dạng `{format}` cần `ffmpeg` (không tìm thấy `runtime/ffmpeg.exe` hoặc `ffmpeg` trên PATH). Hãy dùng `wav` hoặc `pcm`."
+                    )
+                } else {
+                    format!(
+                        "Định dạng `{format}` cần `ffmpeg` (không tìm thấy `ffmpeg` trên PATH; cài bằng `sudo apt install ffmpeg` hoặc `brew install ffmpeg`). Hãy dùng `wav` hoặc `pcm`."
+                    )
+                }
             })?;
             let id = uuid::Uuid::new_v4();
             let in_wav = std::env::temp_dir().join(format!("vieneu-http-in-{id}.wav"));
@@ -1664,6 +1670,29 @@ fn build_router(state: ApiState) -> Router {
         .with_state(state)
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    eprintln!("\nĐang tắt VieNeu HTTP server...");
+}
+
 pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
     let t_load = Instant::now();
     let engine = VieNeuEngine::load_variant(&cfg.home, &cfg.variant, cfg.threads, cfg.want_cuda)?;
@@ -1737,10 +1766,7 @@ pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
     println!("  Routes  : GET /health, GET /v1/models, POST /v1/models/unload, GET /v1/voices, GET|DELETE /v1/voices/{{id}}, POST /v1/voices/clone, POST /v1/audio/speech, POST /v1/audio/clone, POST /v1/g2p");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            eprintln!("\nĐang tắt VieNeu HTTP server...");
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| format!("Lỗi HTTP server: {e}"))
 }

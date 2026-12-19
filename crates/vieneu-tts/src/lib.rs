@@ -11,8 +11,8 @@ pub mod ort_runtime;
 pub use engine::{
     AdaptiveDenoiseAction, CODEC_REVISION, CODEC_REPO, CODEC_SAMPLES_PER_FRAME,
     DEFAULT_IDLE_TIMEOUT_SECS, DownloadOptions, ENCODER_PAD_CODE, GapKind, ModelVariant,
-    NativeVieNeuEngine, ORT_MACOS_COMPAT_VERSION, ORT_MACOS_X86_64_VERSION, ORT_RELEASE_VERSION,
-    OrtDownloadFlavor,
+    NativeVieNeuEngine, ORT_LINUX_COMPAT_VERSION, ORT_MACOS_COMPAT_VERSION,
+    ORT_MACOS_X86_64_VERSION, ORT_RELEASE_VERSION, OrtDownloadFlavor,
     PresetVoice, PresetVoiceInfo, SeaG2pPipeline, SynthParams, VOICE_ENHANCED_REVISION,
     VOICE_MODEL, VOICE_MODEL_ENHANCED, VOICE_REVISION, VOICE_SAMPLE_RATE, VieNeuEngine,
     VieNeuTokenizer, VoiceProfile, apply_punc_norm, cosine_similarity, decide_adaptive_denoise,
@@ -27,8 +27,9 @@ pub use engine::{
 };
 
 pub use ort_runtime::{
-    KaldiWindow, WinJobObject, build_ort_session_device, cpu_threads, detect_macos_version,
-    detect_music_prob_16k_sync, get_ort_env, has_cuda_onnx_provider, kaldi_fbank,
-    macos_supports_coreml_14_4, parse_macos_version_str, preclean_models_dir, resolve_ffmpeg,
+    KaldiWindow, WinJobObject, build_ort_session_device, cpu_threads, detect_installed_cuda_major,
+    detect_linux_glibc_version, detect_macos_version, detect_music_prob_16k_sync, get_ort_env,
+    has_cuda_onnx_provider, kaldi_fbank, linux_supports_ort_1_31, macos_supports_coreml_14_4,
+    parse_glibc_version_str, parse_macos_version_str, preclean_models_dir, resolve_ffmpeg,
     resolve_home, resolve_onnxruntime_dll, resolve_onnxruntime_lib, trim_process_memory,
 };

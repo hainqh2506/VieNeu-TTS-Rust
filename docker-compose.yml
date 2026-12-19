@@ -1,0 +1,66 @@
+services:
+  # ---------------------------------------------------------------------------
+  # 1. Mặc định: Chạy CPU trên mọi VPS Linux (Ubuntu/Debian x86_64 & ARM64),
+  #    macOS hoặc Windows:
+  #      docker compose up -d --build
+  # ---------------------------------------------------------------------------
+  vieneu:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        RUNTIME_IMAGE: ubuntu:24.04
+        ORT_FLAVOR: cpu
+    image: vieneu-tts-rust:cpu
+    container_name: vieneu-tts
+    restart: unless-stopped
+    ports:
+      - "${VIENEU_PORT:-8080}:8080"
+    environment:
+      # Model mặc định `base` (mở, không cần HF_TOKEN); đổi sang `enhanced` nếu đã Accept repo + có HF_TOKEN
+      VIENEU_MODEL: ${VIENEU_MODEL:-base}
+      # Tự giải phóng model khỏi RAM sau 20 giây nhàn rỗi (~1 GB -> ~42 MB); đặt 0 để giữ nóng liên tục
+      VIENEU_IDLE_TIMEOUT: ${VIENEU_IDLE_TIMEOUT:-20}
+      # Tuỳ chọn khoá Bearer API Key cho HTTP API (để trống = mở tự do)
+      VIENEU_API_KEY: ${VIENEU_API_KEY:-}
+      # Tuỳ chọn HuggingFace token (chỉ cần khi dùng VIENEU_MODEL=enhanced)
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_ENDPOINT: ${HF_ENDPOINT:-https://huggingface.co}
+    volumes:
+      # Lưu bền vững checkpoint model & hồ sơ giọng nhân bản trên máy chủ
+      - ./models:/app/models
+      - ./voices:/app/voices
+
+  # ---------------------------------------------------------------------------
+  # 2. Tuỳ chọn GPU NVIDIA (CUDA 12 + cuDNN 9, yêu cầu nvidia-container-toolkit):
+  #      docker compose --profile gpu up -d --build vieneu-gpu
+  # ---------------------------------------------------------------------------
+  vieneu-gpu:
+    profiles: ["gpu"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        RUNTIME_IMAGE: nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
+        ORT_FLAVOR: cuda12
+    image: vieneu-tts-rust:cuda12
+    container_name: vieneu-tts-gpu
+    restart: unless-stopped
+    ports:
+      - "${VIENEU_PORT:-8080}:8080"
+    environment:
+      VIENEU_MODEL: ${VIENEU_MODEL:-base}
+      VIENEU_IDLE_TIMEOUT: ${VIENEU_IDLE_TIMEOUT:-20}
+      VIENEU_API_KEY: ${VIENEU_API_KEY:-}
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_ENDPOINT: ${HF_ENDPOINT:-https://huggingface.co}
+    volumes:
+      - ./models:/app/models
+      - ./voices:/app/voices
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
