@@ -84,7 +84,8 @@ jobs:
           pip3 install --user --break-system-packages cargo-zigbuild ziglang
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.local/bin:$PATH"
-          cargo zigbuild --version
+          cargo-zigbuild --version
+          python3 -m ziglang version
 
       - name: Run unit tests
         if: matrix.run_tests
