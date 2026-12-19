@@ -1,17 +1,18 @@
 services:
   # ---------------------------------------------------------------------------
-  # 1. Mặc định: Chạy CPU trên mọi VPS Linux (Ubuntu/Debian x86_64 & ARM64),
-  #    macOS hoặc Windows:
-  #      docker compose up -d --build
+  # 1. Mặc định: Tải ảnh dựng sẵn từ GHCR (multi-arch linux/amd64 & linux/arm64)
+  #    Chạy ngay trên mọi VPS Ubuntu/Debian/ARM64 không cần clone repo hay build:
+  #      docker compose up -d
   # ---------------------------------------------------------------------------
   vieneu:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      args:
-        RUNTIME_IMAGE: ubuntu:24.04
-        ORT_FLAVOR: cpu
-    image: vieneu-tts-rust:cpu
+    image: ghcr.io/vuisme/vieneu-tts-rust:latest
+    # Bỏ ghi chú khối `build` dưới đây nếu muốn tự biên dịch từ mã nguồn cục bộ:
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+    #   args:
+    #     RUNTIME_IMAGE: ubuntu:24.04
+    #     ORT_FLAVOR: cpu
     container_name: vieneu-tts
     restart: unless-stopped
     ports:
@@ -33,17 +34,18 @@ services:
 
   # ---------------------------------------------------------------------------
   # 2. Tuỳ chọn GPU NVIDIA (CUDA 12 + cuDNN 9, yêu cầu nvidia-container-toolkit):
-  #      docker compose --profile gpu up -d --build vieneu-gpu
+  #      docker compose --profile gpu up -d vieneu-gpu
   # ---------------------------------------------------------------------------
   vieneu-gpu:
     profiles: ["gpu"]
-    build:
-      context: .
-      dockerfile: Dockerfile
-      args:
-        RUNTIME_IMAGE: nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
-        ORT_FLAVOR: cuda12
-    image: vieneu-tts-rust:cuda12
+    image: ghcr.io/vuisme/vieneu-tts-rust:cuda12
+    # Bỏ ghi chú khối `build` dưới đây nếu muốn tự biên dịch bản GPU cục bộ:
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+    #   args:
+    #     RUNTIME_IMAGE: nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
+    #     ORT_FLAVOR: cuda12
     container_name: vieneu-tts-gpu
     restart: unless-stopped
     ports:

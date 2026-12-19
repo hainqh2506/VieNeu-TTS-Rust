@@ -92,6 +92,7 @@ Mọi gói phát hành trên [GitHub Releases](https://github.com/vuisme/VieNeu-
 | **Linux (Ubuntu 18.04–26.04 / Debian / RHEL)** | `x86_64` | `vieneu-linux-x86_64.tar.gz` | `v1.31.1` (`GLIBC 2.27+`; `download` tự hạ `v1.19.2` nếu `glibc < 2.28`, hỗ trợ `--ort cuda`) |
 | **Linux ARM64 (Oracle Ampere / Graviton / Hetzner CAX)** | `arm64` | `vieneu-linux-arm64.tar.gz` | `v1.31.1` (`GLIBC 2.28+`; `download` tự hạ `v1.19.2` nếu `glibc < 2.28`) |
 | **Windows 10 / 11** | `x86_64` | `vieneu-windows-x86_64.zip` | `v1.31.1` (CPU, nâng cấp CUDA qua `--ort cuda\|cuda12\|cuda13`) |
+| **Docker Image (GHCR)** | `amd64` & `arm64` | `ghcr.io/vuisme/vieneu-tts-rust:latest` / `:cuda12` | `v1.31.1` + `ffmpeg` đóng gói sẵn (kéo về chạy ngay không cần build) |
 
 ### 🍎 macOS (Apple Silicon M1–M4 & Intel `x86_64`)
 
@@ -176,24 +177,29 @@ tar -xzf vieneu-linux-arm64.tar.gz && cd vieneu-linux-arm64 && chmod +x ./vieneu
 >   WantedBy=multi-user.target
 >   ```
 
-### 🐳 Triển khai nhanh bằng Docker & Docker Compose (CPU & NVIDIA GPU)
+### 🐳 Triển khai nhanh bằng Docker & Docker Compose (GHCR dựng sẵn — CPU & NVIDIA GPU)
 
-Kho mã nguồn đi kèm sẵn [`Dockerfile`](Dockerfile) (multi-stage hỗ trợ cả `linux/amd64` và `linux/arm64`, tích hợp sẵn `ffmpeg` cho MP3/Opus/FLAC/AAC + `HEALTHCHECK` không đánh thức model khi đang giải phóng RAM) và [`docker-compose.yml`](docker-compose.yml):
+Docker image được build và phát hành tự động lên **GitHub Container Registry (GHCR)** qua GitHub Actions ([`.github/workflows/docker.yml`](.github/workflows/docker.yml)), tích hợp sẵn `ffmpeg` cho MP3/Opus/FLAC/AAC + `HEALTHCHECK` không đánh thức model khi đang giải phóng RAM:
+
+| Image GHCR | Kiến trúc | Mô tả |
+| :--- | :---: | :--- |
+| `ghcr.io/vuisme/vieneu-tts-rust:latest` (hoặc `:0.1.3`, `:cpu`) | `linux/amd64`, `linux/arm64` | Bản CPU (Ubuntu 24.04 + ORT `v1.31.1` + `ffmpeg`) cho mọi VPS x86_64 & ARM64 |
+| `ghcr.io/vuisme/vieneu-tts-rust:cuda12` (hoặc `:0.1.3-cuda12`, `:gpu`) | `linux/amd64` | Bản GPU NVIDIA (CUDA 12.6 + cuDNN 9 + ORT CUDA 12 + `ffmpeg`) |
+
+#### Cách 1: Chạy ngay bằng Docker Compose (2 lệnh — không cần clone repo hay cài Rust!)
 
 ```bash
-git clone https://github.com/vuisme/VieNeu-TTS-Rust.git
-cd VieNeu-TTS-Rust
+# 1. Tải đúng tệp docker-compose.yml về VPS
+curl -fLO https://raw.githubusercontent.com/vuisme/VieNeu-TTS-Rust/main/docker-compose.yml
 
-# 1A. Chạy trên mọi VPS / máy chủ CPU (mặc định tự tải model `base` vào ./models ở lần đầu):
-docker compose up -d --build
+# 2A. Chạy trên mọi VPS / máy chủ CPU (kéo image dựng sẵn từ GHCR, tự tải model `base` vào ./models ở lần đầu):
+docker compose up -d
 
-# 1B. HOẶC chạy trên VPS có GPU NVIDIA (CUDA 12 + cuDNN 9, yêu cầu nvidia-container-toolkit):
-docker compose --profile gpu up -d --build vieneu-gpu
+# 2B. HOẶC chạy trên VPS có GPU NVIDIA (yêu cầu nvidia-container-toolkit):
+docker compose --profile gpu up -d vieneu-gpu
 
-# 2. Theo dõi tiến độ tải model & khởi động:
+# 3. Theo dõi tiến độ tải model & kiểm tra API:
 docker compose logs -f
-
-# 3. Kiểm tra trạng thái & thử sinh file MP3 trực tiếp qua API:
 curl http://127.0.0.1:8080/health
 curl -X POST http://127.0.0.1:8080/v1/audio/speech \
   -H "Content-Type: application/json" \
@@ -203,6 +209,22 @@ curl -X POST http://127.0.0.1:8080/v1/audio/speech \
 # 4. Dừng dịch vụ êm ái (bắt SIGTERM trực tiếp tại PID 1 trong < 2 giây):
 docker compose down
 ```
+
+#### Cách 2: Chạy 1 lệnh `docker run` trực tiếp (không cần cả `docker-compose.yml`)
+
+```bash
+# CPU (tự chọn amd64 hoặc arm64 theo máy chủ):
+docker run -d --name vieneu-tts --restart unless-stopped \
+  -p 8080:8080 -v ./models:/app/models -v ./voices:/app/voices \
+  ghcr.io/vuisme/vieneu-tts-rust:latest
+
+# GPU NVIDIA (CUDA 12 + cuDNN 9):
+docker run -d --gpus all --name vieneu-tts-gpu --restart unless-stopped \
+  -p 8080:8080 -v ./models:/app/models -v ./voices:/app/voices \
+  ghcr.io/vuisme/vieneu-tts-rust:cuda12
+```
+
+> **Tự build Docker image cục bộ từ mã nguồn:** `git clone https://github.com/vuisme/VieNeu-TTS-Rust.git && cd VieNeu-TTS-Rust && docker build -t ghcr.io/vuisme/vieneu-tts-rust:latest .` (hoặc thêm `--build-arg RUNTIME_IMAGE=nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04 --build-arg ORT_FLAVOR=cuda12` cho GPU).
 
 **Biến môi trường hỗ trợ trong `docker-compose.yml` (có thể đặt trong tệp `.env` cùng thư mục):**
 
@@ -523,7 +545,8 @@ with client.audio.speech.with_streaming_response.create(
 VieNeu-TTS-Rust/
 ├── .github/workflows/
 │   ├── ci.yml                     # CI đa nền tảng (Windows / Linux / macOS ARM64 & Intel)
-│   └── release.yml                # Tự đóng gói 5 bản phát hành (Win / Linux x86_64 & ARM64 / macOS ARM64 & Intel) khi gắn tag v*
+│   ├── release.yml                # Tự đóng gói 5 bản phát hành (Win / Linux x86_64 & ARM64 / macOS ARM64 & Intel) khi gắn tag v*
+│   └── docker.yml                 # Tự build & đẩy Docker image đa kiến trúc (CPU amd64/arm64 & CUDA 12) lên GHCR
 ├── assets/
 │   └── voices_v3_turbo.json       # 25 giọng đọc tiếng Việt 3 miền dựng sẵn (Apache-2.0)
 ├── crates/

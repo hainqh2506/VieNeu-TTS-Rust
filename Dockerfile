@@ -5,10 +5,12 @@ ARG ORT_VERSION=1.31.1
 ARG ORT_FLAVOR=cpu
 
 # -----------------------------------------------------------------------------
-# Stage 1: Build pure-Rust `vieneu` binary + stage matching ONNX Runtime libs
+# Stage 1: Build pure-Rust `vieneu` natively on $BUILDPLATFORM (zero QEMU
+#          overhead for Rust/LLVM LTO cross-compilation via cargo-zigbuild)
 # -----------------------------------------------------------------------------
-FROM ubuntu:24.04 AS builder
+FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS builder
 
+ARG BUILDARCH
 ARG TARGETARCH
 ARG ORT_VERSION=1.31.1
 ARG ORT_FLAVOR=cpu
@@ -32,7 +34,27 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY assets ./assets
 
-RUN cargo build --release --bin vieneu
+RUN set -eu; \
+    RAW_BUILD="${BUILDARCH:-$(uname -m)}"; \
+    RAW_TARGET="${TARGETARCH:-$(uname -m)}"; \
+    case "$RAW_BUILD" in amd64|x86_64) BUILD_A="amd64" ;; arm64|aarch64) BUILD_A="arm64" ;; *) BUILD_A="$RAW_BUILD" ;; esac; \
+    case "$RAW_TARGET" in amd64|x86_64) TARGET_A="amd64" ;; arm64|aarch64) TARGET_A="arm64" ;; *) echo "Unsupported target: $RAW_TARGET" >&2; exit 1 ;; esac; \
+    mkdir -p /stage; \
+    if [ "$BUILD_A" = "$TARGET_A" ]; then \
+      cargo build --release --bin vieneu; \
+      cp /build/target/release/vieneu /stage/vieneu; \
+    else \
+      case "$TARGET_A" in \
+        arm64) RUST_TARGET="aarch64-unknown-linux-gnu"; ZIG_TARGET="aarch64-unknown-linux-gnu.2.28" ;; \
+        amd64) RUST_TARGET="x86_64-unknown-linux-gnu"; ZIG_TARGET="x86_64-unknown-linux-gnu.2.27" ;; \
+      esac; \
+      apt-get update && apt-get install -y --no-install-recommends python3-pip && rm -rf /var/lib/apt/lists/*; \
+      pip3 install --no-cache-dir --break-system-packages cargo-zigbuild ziglang; \
+      rustup target add "$RUST_TARGET"; \
+      cargo zigbuild --release --target "$ZIG_TARGET" --bin vieneu; \
+      cp "/build/target/${RUST_TARGET}/release/vieneu" /stage/vieneu; \
+    fi; \
+    chmod +x /stage/vieneu
 
 # Pre-stage matching ONNX Runtime shared libraries (preserving .so symlinks)
 RUN set -eu; \
@@ -63,6 +85,12 @@ RUN set -eu; \
 # -----------------------------------------------------------------------------
 FROM ${RUNTIME_IMAGE} AS runtime
 
+LABEL org.opencontainers.image.title="VieNeu-TTS-Rust" \
+      org.opencontainers.image.description="Pure-Rust VieNeu-TTS v3 Turbo 48 kHz Vietnamese TTS & Zero-Shot Voice Cloning (CLI & OpenAI HTTP API)" \
+      org.opencontainers.image.source="https://github.com/vuisme/VieNeu-TTS-Rust" \
+      org.opencontainers.image.url="https://github.com/vuisme/VieNeu-TTS-Rust" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
 ENV DEBIAN_FRONTEND=noninteractive \
     VIENEU_HOME=/app \
     VIENEU_IDLE_TIMEOUT=20
@@ -75,7 +103,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /app/assets /app/runtime /app/models /app/voices
 
-COPY --from=builder /build/target/release/vieneu /usr/local/bin/vieneu
+COPY --from=builder /stage/vieneu /usr/local/bin/vieneu
 COPY --from=builder /build/assets/voices_v3_turbo.json /app/assets/voices_v3_turbo.json
 COPY --from=builder /stage/runtime/ /app/runtime/
 
